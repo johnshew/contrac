@@ -121,7 +121,7 @@ jobs:
       - uses: microsoft/microsoft-store-apppublisher@d30483f9327f54c0f6b876544c0b0083604cebd6
         with:
           version: v0.4.2
-      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: inputs.operation == 'publish' || inputs.operation == 'resume'
         with:
           name: installed-test-x64
