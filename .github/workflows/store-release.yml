@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: microsoft/microsoft-store-apppublisher@d30483f9327f54c0f6b876544c0b0083604cebd6
+      - uses: microsoft/microsoft-store-apppublisher@c24887784bbe66540af0bc4b8f5a808587df15d2
         continue-on-error: true
         with:
           version: v0.4.2
@@ -118,7 +118,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: microsoft/microsoft-store-apppublisher@d30483f9327f54c0f6b876544c0b0083604cebd6
+      - uses: microsoft/microsoft-store-apppublisher@c24887784bbe66540af0bc4b8f5a808587df15d2
         with:
           version: v0.4.2
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
