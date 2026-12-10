@@ -107,7 +107,24 @@ function Assert-ReleaseConfig {
     $version = [version]$config.storeVersion
     if ($version.ToString() -cne $config.storeVersion -or $version.Major -gt 65535 -or $version.Minor -gt 65535 -or $version.Build -gt 65535) { throw 'Invalid Store version components.' }
     if ([string]::IsNullOrWhiteSpace($config.releaseNotes) -or $config.releaseNotes.Length -gt 1500) { throw 'Release notes are missing or too long.' }
+    if ($config.PSObject.Properties['description'] -and ([string]::IsNullOrWhiteSpace($config.description) -or $config.description.Length -gt 10000)) { throw 'Store description is empty or exceeds 10000 characters.' }
+    if ($config.PSObject.Properties['shortDescription'] -and ([string]::IsNullOrWhiteSpace($config.shortDescription) -or $config.shortDescription.Length -gt 270)) { throw 'Store short description is empty or exceeds 270 characters.' }
+    if ($config.PSObject.Properties['features']) {
+        $features = @($config.features)
+        if ($features.Count -gt 20) { throw 'Store features list exceeds 20 items.' }
+        foreach ($feature in $features) {
+            if ([string]::IsNullOrWhiteSpace([string]$feature) -or ([string]$feature).Length -gt 200) { throw 'Each Store feature must be 1-200 characters.' }
+        }
+    }
     if ($config.privacyUrl -cne 'https://vivitap.com/privacy.html') { throw 'Unexpected privacy endpoint.' }
+}
+
+function Set-ListingMetadata($Submission) {
+    $baseListing = $Submission.listings.($config.locale).baseListing
+    $baseListing.releaseNotes = $config.releaseNotes
+    if ($config.PSObject.Properties['description']) { $baseListing.description = $config.description }
+    if ($config.PSObject.Properties['shortDescription']) { $baseListing.shortDescription = $config.shortDescription }
+    if ($config.PSObject.Properties['features']) { $baseListing.features = @($config.features) }
 }
 
 function Assert-GitHubReleaseAvailable([string]$Version, [string]$Token) {
@@ -319,7 +336,7 @@ if ($Phase -eq 'Submit') {
         $submission = Get-CliSubmission
         Assert-CliBaseline $application $submission
         $baselineHash = Get-SettingsHash $submission
-        $submission.listings.($config.locale).baseListing.releaseNotes = $config.releaseNotes
+        Set-ListingMetadata $submission
         $payload = @{
             schemaVersion = 1; version = $config.storeVersion; packageName = $assets.Packages[0].Name
             packageHash = $assets.Packages[0].Sha256; baselineId = $submission.id; baselineSettingsHash = $baselineHash
@@ -404,8 +421,8 @@ if ($Phase -eq 'Submit') {
     if ($checkpoint.Stage -eq 'Uploaded' -or
         ($checkpoint.Stage -eq 'MetadataRequested' -and (Get-SettingsHash $submission) -ceq $deployment.payload.baselineSettingsHash)) {
         if ((Get-SettingsHash $submission) -cne $deployment.payload.baselineSettingsHash) { throw 'Draft settings changed before metadata update.' }
-        $submission.listings.($config.locale).baseListing.releaseNotes = $config.releaseNotes
-        if ((Get-SettingsHash $submission) -cne $deployment.payload.expectedSettingsHash) { throw 'Release notes differ from the recorded deployment.' }
+        Set-ListingMetadata $submission
+        if ((Get-SettingsHash $submission) -cne $deployment.payload.expectedSettingsHash) { throw 'Listing metadata differs from the recorded deployment.' }
         Set-DeploymentStage $deployment 'MetadataRequested' $submission.id
         Assert-OwnedPending $submission.id
         $null = Invoke-HostedStoreApi -Kind Update -SubmissionId $submission.id -Body $submission

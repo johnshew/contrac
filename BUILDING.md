@@ -90,8 +90,12 @@ gh workflow run store-release.yml --ref main -f operation=resume
   and packages once via `prepare-release.yml`, publishes an immutable GitHub
   prerelease (`store-v<Version>`), downloads and signs a copy for hosted
   install + smoke testing via `test-release.yml` (requiring the captured
-  snapshot), and submits the original unsigned `.msixbundle` to Partner Center
-  via `msix/store-cli-release.ps1`.
+  snapshot), and submits the original unsigned `.msixbundle` plus the Store
+  listing text configured in `msix/release-config.json` (`releaseNotes`,
+  `description`, `shortDescription`, and `features`) to Partner Center via
+  `msix/store-cli-release.ps1`. Screenshots are preserved from the prior
+  published baseline unless updated in Partner Center when the UI changes
+  (recommended desktop size: `1366×768` PNG).
 - **`status`** — read-only reconciliation against the recorded submission ID.
   Finalizes the GitHub prerelease (`isPrerelease: false`) only after Partner
   Center reports `Published`. Dispatch `status` manually after submission; it

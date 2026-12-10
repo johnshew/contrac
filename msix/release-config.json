@@ -8,5 +8,15 @@
   "storeCliInformationalVersion": "0.4.2.2+9731b77e47",
   "locale": "en-us",
   "releaseNotes": "A new, simpler window with a clearer chart, a day of history, settings for the addresses checked and the log folder, a new tray icon that shows when you are offline, and lower memory use.",
+  "description": "Connection Tracker (Contrac) is a lightweight Windows utility that continuously monitors your internet connection, alerts you when you go offline, and writes timestamped logs you can share with your ISP or use to diagnose dropouts.\n\nContrac probes multiple internet endpoints every second, plots round-trip latency and outages across 1-minute, 10-minute, 1-hour, and 24-hour charts, and runs quietly in your system tray with a live status icon that changes when your connection drops.\n\nAll settings and logs stay on your device — no account, no cloud service, and no telemetry.",
+  "shortDescription": "Lightweight Windows internet connection monitor with live latency charts, system tray outage alerts, and local CSV/text logs.",
+  "features": [
+    "Continuous internet monitoring across multiple customizable probe addresses",
+    "Live latency and outage chart with 1m, 10m, 1h, and 24h time windows",
+    "System tray icon and notifications that alert you when your connection drops",
+    "Timestamped outage logs and CSV sample export for ISP troubleshooting",
+    "Automatic Windows light and dark theme support with low memory usage",
+    "Local-only operation with no telemetry or data collection"
+  ],
   "privacyUrl": "https://vivitap.com/privacy.html"
 }
