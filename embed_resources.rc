@@ -1,0 +1,10 @@
+#define RT_MANIFEST 24
+1 RT_MANIFEST "embed_resources.exe.manifest"
+// The program's icon. Explorer shows the first icon in the file, and named
+// resources come before numbered ones, so this must stay the only name.
+MAINICON ICON "resources/contrac.ico"
+// Notification-area icons; the numbers are `tray::icon_id`'s.
+101 ICON "resources/tray-dark-ok.ico"
+102 ICON "resources/tray-dark-offline.ico"
+103 ICON "resources/tray-light-ok.ico"
+104 ICON "resources/tray-light-offline.ico"

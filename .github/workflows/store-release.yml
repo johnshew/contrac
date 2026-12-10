@@ -1,0 +1,162 @@
+name: Store release
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Read-only prerequisites or publish the configured release
+        required: true
+        default: preflight
+        type: choice
+        options: [preflight, publish, resume, status]
+
+permissions:
+  contents: read
+
+env:
+  GH_PROMPT_DISABLED: '1'
+  GIT_TERMINAL_PROMPT: '0'
+
+concurrency:
+  group: contrac-store-release
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.operation == 'preflight' || inputs.operation == 'publish')
+    runs-on: windows-2022
+    environment: store
+    outputs:
+      version: ${{ steps.configuration.outputs.version }}
+    permissions:
+      contents: read
+      deployments: read
+      id-token: write
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+      STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+      STORE_SELLER_ID: ${{ vars.STORE_SELLER_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: microsoft/microsoft-store-apppublisher@d30483f9327f54c0f6b876544c0b0083604cebd6
+        continue-on-error: true
+        with:
+          version: v0.4.2
+      - name: Read release configuration
+        id: configuration
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Get-Content ./msix/release-config.json -Raw | ConvertFrom-Json
+          if ($config.storeVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z') { throw 'Invalid release version.' }
+          "version=$($config.storeVersion)" >> $env:GITHUB_OUTPUT
+      - name: Confirm prerequisites without Store mutation
+        run: ./msix/store-cli-release.ps1 -Phase Preflight
+
+  signing-preflight:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && (inputs.operation == 'preflight' || inputs.operation == 'publish')
+    runs-on: windows-2022
+    environment: test-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate signing configuration before preparing assets
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+        env:
+          TEST_SIGNING_PFX_BASE64: ${{ secrets.TEST_SIGNING_PFX_BASE64 }}
+          TEST_SIGNING_PASSWORD: ${{ secrets.TEST_SIGNING_PASSWORD }}
+          TEST_SIGNING_THUMBPRINT: ${{ vars.TEST_SIGNING_THUMBPRINT }}
+        run: ./msix/test-release.ps1 -Phase Preflight
+
+  prepare:
+    needs: [preflight, signing-preflight]
+    if: inputs.operation == 'publish'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/prepare-release.yml
+    with:
+      package_version: ${{ needs.preflight.outputs.version }}
+      publish: true
+
+  package-test:
+    needs: [preflight, prepare]
+    if: inputs.operation == 'publish'
+    uses: ./.github/workflows/test-release.yml
+    secrets: inherit
+    with:
+      package_version: ${{ needs.preflight.outputs.version }}
+
+  store:
+    needs: [package-test, resume-package-test]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      ((inputs.operation == 'publish' && needs.package-test.result == 'success') ||
+      (inputs.operation == 'resume' && needs.resume-package-test.result == 'success') ||
+      inputs.operation == 'status')
+    runs-on: windows-2022
+    timeout-minutes: 30
+    environment: store
+    permissions:
+      contents: write
+      deployments: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      STORE_TENANT_ID: ${{ vars.STORE_TENANT_ID }}
+      STORE_CLIENT_ID: ${{ vars.STORE_CLIENT_ID }}
+      STORE_SELLER_ID: ${{ vars.STORE_SELLER_ID }}
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: microsoft/microsoft-store-apppublisher@d30483f9327f54c0f6b876544c0b0083604cebd6
+        with:
+          version: v0.4.2
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        if: inputs.operation == 'publish' || inputs.operation == 'resume'
+        with:
+          name: installed-test-x64
+          path: target/package-test
+      - name: Submit verified release
+        if: inputs.operation == 'publish' || inputs.operation == 'resume'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $snapshots = @(Get-ChildItem target/package-test -Filter window.png -Recurse -File)
+          if (-not $snapshots.Count) { throw 'Package test snapshot is missing.' }
+          ./msix/store-cli-release.ps1 -Phase Submit -SnapshotPath $snapshots[0].FullName
+      - name: Reconcile publication and finalize GitHub release
+        run: ./msix/store-cli-release.ps1 -Phase Status
+
+  resume-configuration:
+    if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.operation == 'resume'
+    runs-on: windows-2022
+    outputs:
+      version: ${{ steps.configuration.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: configuration
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Get-Content ./msix/release-config.json -Raw | ConvertFrom-Json
+          if ($config.storeVersion -notmatch '\A[0-9]+\.[0-9]+\.[0-9]+\.0\z') { throw 'Invalid release version.' }
+          "version=$($config.storeVersion)" >> $env:GITHUB_OUTPUT
+
+  resume-package-test:
+    needs: resume-configuration
+    if: inputs.operation == 'resume'
+    uses: ./.github/workflows/test-release.yml
+    secrets: inherit
+    with:
+      package_version: ${{ needs.resume-configuration.outputs.version }}

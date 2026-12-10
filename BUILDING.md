@@ -1,0 +1,132 @@
+# Building and Releasing Connection Tracker
+
+This guide covers local Windows builds, validation, MSIX packaging, and the
+GitHub Actions Microsoft Store release pipeline.
+
+## Prerequisites
+
+- Windows 10/11 x64
+- Rust toolchain (pinned in `msix/release-config.json`, currently `1.98.1`) with the `x86_64-pc-windows-msvc` target and MSVC build tools
+- Windows 10/11 SDK (`MakeAppx.exe`, `SignTool.exe`, and `dumpbin.exe`) for packaging
+- `cargo-audit` `0.22.2` for dependency auditing:
+
+```powershell
+cargo install cargo-audit --version 0.22.2 --locked
+```
+
+## Local Build, Test, and Audit
+
+All validation and release builds use `--locked` so `Cargo.lock` changes remain
+deliberate and auditable:
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
+cargo fmt --check
+cargo audit
+```
+
+## Packaging and Smoke Testing
+
+`msix/package.ps1` packages an already-built x64 release executable into an
+unsigned `.msix` under `target/`. It does not build, test, sign, or publish:
+
+```powershell
+.\msix\package.ps1 -Architecture x64 -Version 2.0.0.0
+```
+
+The packaging script enforces two binary invariants:
+
+- **Static CRT** — the executable links the C runtime statically (`+crt-static`).
+- **Reviewed DLL allowlist** — `dumpbin /dependents` must list only the in-box
+  Windows system DLLs allowlisted in `msix/package.ps1`. Any new DLL import
+  requires an explicit deployment review before updating the allowlist.
+
+Run the native UI smoke test against the release executable in an interactive
+Windows desktop session (or on a hidden desktop so it never takes keyboard
+focus):
+
+```powershell
+pwsh -NoProfile -File .\msix\smoke.ps1 -Architecture x64
+powershell -MTA -NoProfile -File .\msix\smoke.ps1 -Architecture x64 -HiddenDesktop
+```
+
+`msix/smoke.ps1` verifies non-activating launch, expected controls, settings
+panel round-trip, non-blank chart capture, clean `WM_CLOSE` exit, and that
+saved user settings in `HKCU\SOFTWARE\Vivitap\Contrac` are left unchanged.
+
+## Versioning
+
+Contrac maintains two distinct version numbers:
+
+- **Cargo version** in `Cargo.toml` (semver, e.g., `2.0.0`), reported when
+  running unpackaged.
+- **Four-part Store package version** in `msix/release-config.json` (e.g.,
+  `2.0.0.0`, final component always `0`), used by `AppxManifest.xml` and the
+  Store release workflow.
+
+Once a Windows 10/11 app has shipped to the Store as an `.msixbundle`, later
+submissions must continue using the `.msixbundle` format (`msix/bundle.ps1`
+wraps the verified unsigned x64 `.msix` without rebuilding or signing it).
+
+## Store Release Pipeline
+
+Releases are automated from `main` via `.github/workflows/store-release.yml`
+using manual `workflow_dispatch`:
+
+```powershell
+gh workflow run store-release.yml --ref main -f operation=preflight
+gh workflow run store-release.yml --ref main -f operation=publish
+gh workflow run store-release.yml --ref main -f operation=status
+gh workflow run store-release.yml --ref main -f operation=resume
+```
+
+### Operations
+
+- **`preflight`** — read-only validation of `msix/release-config.json`, Store
+  OIDC access, SDK/MSVC tools, GitHub tag availability, unresolved deployments,
+  Store baseline, and in-memory test-signing certificate checks.
+- **`publish`** — runs `preflight` + `signing-preflight`, builds/tests/audits
+  and packages once via `prepare-release.yml`, publishes an immutable GitHub
+  prerelease (`store-v<Version>`), downloads and signs a copy for hosted
+  install + smoke testing via `test-release.yml` (requiring the captured
+  snapshot), and submits the original unsigned `.msixbundle` to Partner Center
+  via `msix/store-cli-release.ps1`.
+- **`status`** — read-only reconciliation against the recorded submission ID.
+  Finalizes the GitHub prerelease (`isPrerelease: false`) only after Partner
+  Center reports `Published`. Dispatch `status` manually after submission; it
+  never rebuilds or repeats an upload.
+- **`resume`** — reruns hosted signing and smoke tests against the already
+  published immutable GitHub Release assets and resumes Store submission without
+  rebuilding. Always run `status` first after an interruption.
+
+### Environments, OIDC, and Test-Certificate Rotation
+
+- **`store` environment** (restricted to `main`):
+  - Variables: `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_SELLER_ID`.
+  - Authentication: Entra workload identity federation trusting GitHub OIDC
+    subject `repo:johnshew/contrac:environment:store` (audience
+    `api://AzureADTokenExchange`). No long-lived Store client secrets or local
+    certificates are stored in GitHub.
+- **`test-signing` environment**:
+  - Secrets: `TEST_SIGNING_PFX_BASE64`, `TEST_SIGNING_PASSWORD`.
+  - Variable: `TEST_SIGNING_THUMBPRINT`.
+  - Test certificates are short-lived and not timestamped. Rotate before expiry
+    by generating a new code-signing test PFX, updating the two secrets and
+    thumbprint variable, and verifying with `operation=preflight`. Never treat
+    a test certificate as a production trust requirement.
+
+## Release Invariants and Safety Rules
+
+- **Build once; never rebuild between gates.** Promotion order is local checks
+  → immutable GitHub Release → hosted install and smoke test of those exact
+  downloaded assets → Store submission of the original unsigned bundle.
+- **Exact submission targeting.** `msix/store-cli-release.ps1` records the
+  submission ID created via the Store API and targets that exact ID for updates,
+  commit, and status checks. Uncertain creation, upload, or commit stops for
+  inspection rather than deleting a draft or replacing release assets.
+- **No secret or SAS leakage.** Never print or upload raw Store CLI output,
+  submission JSON (which may contain SAS URLs), PFX files, passwords, or tokens.
+- **Human boundaries.** Account configuration, Partner Center legal acceptance,
+  and MFA remain human actions. Recorded skipped checks must be labeled
+  `skipped`, never `passed`.

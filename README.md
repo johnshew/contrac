@@ -1,0 +1,87 @@
+# Connection Tracker
+
+Connection Tracker (Contrac) watches your internet connection from the Windows
+tray. It charts response times, tells you when the connection drops, and keeps
+a log of every outage that you can show your provider.
+
+![Connection Tracker window showing the latency chart, recent outages and the current response time](docs/screenshot.png)
+
+## What it does
+
+- Sends one ping a second to each of four public addresses and charts the
+  replies over the last minute, ten minutes, hour or day.
+- Marks an outage when none of them answers, shows a notification, and turns
+  the tray icon red until the connection returns.
+- Appends each outage to a log file with its start, end and length.
+- Sits in the tray using very little memory, and follows your Windows light or
+  dark setting.
+
+In Settings you can change which addresses are checked (one to eight) and
+where the log files are saved.
+
+## Install
+
+The easiest way is the Microsoft Store:
+
+<https://www.microsoft.com/store/apps/9P7D2CC6Q9DH>
+
+Connection Tracker needs 64-bit Windows 10 or 11.
+
+## Privacy
+
+Connection Tracker checks your connection by sending pings to 1.1.1.2,
+8.8.8.8, 208.67.222.222 and 9.9.9.9, or to the addresses you choose in
+Settings. It sends nothing else over the network and collects no personal
+data. Its log files stay on your computer, in your Documents folder or the
+folder you choose; their names include your computer's name.
+
+The default addresses are operated by Cloudflare, Google, OpenDNS (Cisco) and
+Quad9.
+
+## Log files
+
+Two kinds of file are written to the log folder. Times are local time with the
+offset from UTC.
+
+| File | Contents |
+| --- | --- |
+| `contrac <computer> <start time> timeouts.log` | One line per outage: start, end, length in seconds. |
+| `<computer> <time> samples.log` | Written when you choose `Export samples`: one line per ping with its time, the response in milliseconds or `timeout`, and the address. |
+
+## Build
+
+You need Windows, Rust, and Visual Studio Build Tools with the "Desktop
+development with C++" workload and a Windows SDK.
+
+```powershell
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo run --locked --target x86_64-pc-windows-msvc
+```
+
+[BUILDING.md](BUILDING.md) covers packaging and how a release is made.
+[CHANGELOG.md](CHANGELOG.md) lists what changed in each version.
+
+## How it is built
+
+The app is a single executable written in Rust against the Win32 API, with no
+UI framework. The chart is drawn with Direct2D.
+
+| Path | Purpose |
+| --- | --- |
+| `src/engine.rs` | Probing, outage detection, sample storage and logs. No UI code. |
+| `src/chart_model.rs` | Chart maths: time buckets, scales and ticks. Pure and unit-tested. |
+| `src/chart_d2d.rs` | Draws the chart with Direct2D. |
+| `src/ui_win32.rs`, `src/ui_layout.rs`, `src/ui_theme.rs` | The window, its layout and its colours. |
+| `src/tray.rs` | The tray icon and notifications. |
+| `src/settings.rs` | Settings stored in the registry. |
+| `msix/` | Packaging, test and Store release scripts. |
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
+
+## Thanks
+
+This started in 2020 as a first project to learn Rust. Thanks to
+[Gabriel Dube](https://github.com/gabdube) for native-windows-gui, the toolkit
+the first versions were built on.

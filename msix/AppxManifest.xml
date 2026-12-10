@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:rescap3="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities/3"
+  IgnorableNamespaces="uap rescap rescap3">
+  <Identity
+    Name="16459Vivitap.Contrac"
+    Publisher="CN=10CA1446-242A-41D3-B734-1F7976035DD4"
+    Version="2.0.0.0"
+    ProcessorArchitecture="x64" />
+  <Properties>
+    <DisplayName>Contrac</DisplayName>
+    <PublisherDisplayName>Vivitap</PublisherDisplayName>
+    <Description>Internet Connection Tracker</Description>
+    <Logo>logo-50x50.png</Logo>
+  </Properties>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily
+      Name="Windows.Desktop"
+      MinVersion="10.0.17763.0"
+      MaxVersionTested="10.0.19041.0" />
+  </Dependencies>
+  <Applications>
+    <Application Id="contrac.exe" Executable="contrac.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="Connection Tracker"
+        Description="ISP Connection Tracker"
+        BackgroundColor="transparent"
+        Square150x150Logo="logo-150x150.png"
+        Square44x44Logo="logo-44x44.png" />
+      <Extensions>
+        <rescap3:Extension Category="windows.desktopAppMigration" Executable="contrac.exe" EntryPoint="Windows.FullTrustApplication">
+          <rescap3:DesktopAppMigration>
+            <rescap3:DesktopApp ShortcutPath="%APPDATA%\Microsoft\Windows\Start Menu\Programs\Contrac\contrac.exe.lnk" />
+            <rescap3:DesktopApp ShortcutPath="%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs\Contrac\contrac.exe.lnk" />
+            <rescap3:DesktopApp ShortcutPath="%USERPROFILE%\Desktop\contrac.exe.lnk" />
+          </rescap3:DesktopAppMigration>
+        </rescap3:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

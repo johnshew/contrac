@@ -1,0 +1,2816 @@
+//! The Win32 shell: main window, its child controls, the chart's host
+//! window, the settings panel, the polling timer and the tray wiring.
+//! Everything that can be decided without a window lives in `engine`,
+//! `chart_model`, `ui_layout`, `ui_theme`, `settings` and `tray`.
+//!
+//! Every control that carries information is a real window with text, so
+//! `WM_GETTEXT` and screen readers can read it; the shell only draws that
+//! text itself (owner-draw) so that the whole window can follow the theme.
+//!
+//! Re-entrancy: USER32 calls such as `SetWindowTextW`, `SetWindowPos`,
+//! `ShellExecuteW` and `TrackPopupMenu` call back into the window procedures
+//! before they return. `State` therefore sits in a `RefCell` that is only
+//! ever borrowed through `Shell::with_state`, whose closure must not call
+//! into USER32; a nested borrow is skipped instead of panicking.
+
+use anyhow::{anyhow, Context, Result};
+use chrono::{DateTime, Duration, Local};
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::net::IpAddr;
+use std::os::windows::ffi::OsStrExt;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint, FillRect,
+    GetDC, GetStockObject, GetTextExtentPoint32W, GetTextFaceW, InvalidateRect, RedrawWindow,
+    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor,
+    UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DC_BRUSH, DC_PEN, DEFAULT_CHARSET,
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
+};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::UI::Controls::{
+    ShowScrollBar, DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS,
+    ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    WM_MOUSELEAVE,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_LEFT,
+};
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use winreg::enums::HKEY_CURRENT_USER;
+use winreg::RegKey;
+
+use crate::chart_d2d::{ChartFrame, ChartRenderer};
+use crate::chart_model::{self, Bar, OutageSpan, SCALE_LABELS, SCALE_TOPS, TIME_RANGES};
+use crate::engine::{self, Engine, SampleEvents, MAX_PROBES};
+use crate::settings;
+use crate::tray::{self, MenuCommand, Tray, TrayEvent};
+use crate::ui_layout::{
+    self, Rect, MAX_ADDRESS_ROWS, MAX_PANEL_ROWS, MAX_RULES, RANGE_COUNT, ROW_HEIGHT, SCALE_COUNT,
+};
+use crate::ui_locale::LocaleTimes;
+use crate::ui_theme::{self, Theme};
+use crate::utils;
+
+const WINDOW_TITLE: PCWSTR = w!("Connection Tracker");
+const MAIN_CLASS: PCWSTR = w!("ContracMainWindow");
+const CHART_CLASS: PCWSTR = w!("ContracChart");
+
+const POLL_TIMER_ID: usize = 1;
+const POLL_MILLIS: u32 = 300;
+const GRAPH_REFRESH_MILLIS: i64 = 250;
+
+// Control identifiers. `IsDialogMessageW` sends IDOK (1) for Enter and
+// IDCANCEL (2) for Esc as WM_COMMAND, so real controls start well above.
+const ID_ENTER: usize = 1;
+const ID_ESCAPE: usize = 2;
+const ID_RANGE_FIRST: usize = 201;
+const ID_SCALE_FIRST: usize = 211;
+const ID_MORE: usize = 220;
+/// Opens the settings panel. Not a control: the menu item sends it, and so
+/// can a test, as WM_COMMAND.
+const ID_SETTINGS: usize = 230;
+/// Closes the settings panel: the arrow at its top left.
+const ID_BACK: usize = 231;
+const ID_RESTORE: usize = 232;
+const ID_CHANGE: usize = 233;
+const ID_ADD: usize = 234;
+/// The field a new address is typed into.
+const ID_FIELD: usize = 241;
+/// One per address row: takes that address off the list.
+const ID_REMOVE_FIRST: usize = 251;
+
+// Popup menu commands.
+const MENU_EXPORT: usize = 1;
+const MENU_OPEN_LOGS: usize = 2;
+const MENU_RESET: usize = 3;
+const MENU_SETTINGS: usize = 4;
+const MENU_MESSAGES: usize = 5;
+
+/// What the "more actions" button shows. Its window text is words, for
+/// screen readers; the glyph is only drawn.
+const MORE_GLYPH: &str = "\u{22EF}";
+const MORE_NAME: &str = "More actions";
+
+/// The settings panel's way back to the chart, named the same way.
+const BACK_GLYPH: &str = "\u{2190}";
+const BACK_NAME: &str = "Back to the chart";
+const REMOVE_GLYPH: &str = "\u{00D7}";
+const ADD_CUE: PCWSTR = w!("Add an address");
+const LOCAL_TAG: &str = "local";
+const LOCAL_NAME: &str = "does not count toward outages or latency";
+const LOCAL_TIP: &str = "Local addresses are shown here but don't count toward outages or latency.";
+const FOLDER_NOT_WRITABLE: &str = "Can't write to that folder.";
+
+// Static control styles; the crate has no constants for them. SS_NOTIFY
+// makes a static take the pointer, which a tooltip on it needs.
+const SS_OWNERDRAW: u32 = 0x000D;
+const SS_NOTIFY: u32 = 0x0100;
+
+const TEXT_FACE: PCWSTR = w!("Segoe UI");
+/// Faces for times and durations, best first. The last is always installed.
+const MONO_FACES: [PCWSTR; 2] = [w!("Cascadia Mono"), w!("Consolas")];
+const TEXT_FONT_DIPS: i32 = 12;
+/// Height of an address field's edit control, inside its outline.
+const FIELD_TEXT_DIPS: i32 = 18;
+const FIELD_INSET_DIPS: i32 = 8;
+/// Space between the edge of "Restore defaults" and its words.
+const BUTTON_INSET_DIPS: i32 = 6;
+/// Space between an outage's time and its duration.
+const ROW_COLUMN_GAP_DIPS: i32 = 16;
+const STATUS_MARK_DIPS: i32 = 8;
+
+const CAPTION_STATUS: usize = 0;
+const CAPTION_LOSS: usize = 1;
+const CAPTION_OUTAGES: usize = 2;
+const CAPTION_COUNT: usize = 3;
+
+#[derive(Clone, Copy)]
+struct Controls {
+    main: HWND,
+    ranges: [HWND; RANGE_COUNT],
+    scales: [HWND; SCALE_COUNT],
+    more: HWND,
+    /// "ms", after the scale choices.
+    unit: HWND,
+    chart: HWND,
+    outages: HWND,
+    log: HWND,
+    // The settings panel.
+    back: HWND,
+    title: HWND,
+    probes_caption: HWND,
+    addresses: [HWND; MAX_ADDRESS_ROWS],
+    states: [HWND; MAX_ADDRESS_ROWS],
+    removes: [HWND; MAX_ADDRESS_ROWS],
+    /// Where a new address is typed.
+    field: HWND,
+    add: HWND,
+    /// What is wrong with the address that was typed.
+    hint: HWND,
+    restore: HWND,
+    folder_caption: HWND,
+    folder: HWND,
+    change: HWND,
+    /// What is wrong with the folder that was chosen.
+    folder_hint: HWND,
+    status: HWND,
+    loss: HWND,
+    /// The one tooltip window, or nothing if it could not be made.
+    tips: HWND,
+}
+
+impl Controls {
+    /// Every button the shell draws.
+    fn buttons(&self) -> Vec<HWND> {
+        let mut buttons = vec![self.more, self.back, self.add, self.restore, self.change];
+        buttons.extend_from_slice(&self.ranges);
+        buttons.extend_from_slice(&self.scales);
+        buttons.extend_from_slice(&self.removes);
+        buttons
+    }
+
+    /// Whether `hwnd` is one of the buttons Enter should press.
+    fn is_button(&self, hwnd: HWND) -> bool {
+        self.buttons().contains(&hwnd)
+    }
+
+    /// What is on show while the chart is, apart from the rows under it.
+    fn chart_view(&self) -> Vec<HWND> {
+        let mut controls = vec![self.unit, self.more, self.chart, self.status, self.loss];
+        controls.extend_from_slice(&self.ranges);
+        controls.extend_from_slice(&self.scales);
+        controls
+    }
+}
+
+/// One address in the settings panel's list, as it is drawn.
+#[derive(Debug, PartialEq, Clone)]
+struct AddressView {
+    address: IpAddr,
+    /// A local address is tagged: it does not count while the list has an
+    /// internet address.
+    local: bool,
+    /// What its latest probe came to: `None` before the first result,
+    /// `Some(None)` for a timeout.
+    result: Option<Option<u16>>,
+}
+
+impl AddressView {
+    fn state_text(&self) -> String {
+        match self.result {
+            None => "checking".to_string(),
+            Some(None) => "no reply".to_string(),
+            Some(Some(rtt)) => format!("{} ms", rtt),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Fonts {
+    text: HFONT,
+    mono: HFONT,
+}
+
+impl Fonts {
+    fn create(window: HWND, dpi: u32) -> Fonts {
+        let font = |face: PCWSTR| unsafe {
+            CreateFontW(
+                -ui_layout::scale(TEXT_FONT_DIPS, dpi),
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                face,
+            )
+        };
+        // CreateFontW never fails for a missing face, it substitutes one, so
+        // ask a DC which face each candidate really selects.
+        let mut mono = HFONT::default();
+        unsafe {
+            let dc = GetDC(Some(window));
+            for (index, face) in MONO_FACES.iter().enumerate() {
+                mono = font(*face);
+                let previous = SelectObject(dc, mono.into());
+                let mut name = [0u16; 64];
+                let length = GetTextFaceW(dc, Some(&mut name)).max(1) as usize - 1;
+                SelectObject(dc, previous);
+                let selected = String::from_utf16_lossy(&name[..length.min(name.len())]);
+                if face.to_string().is_ok_and(|wanted| wanted == selected)
+                    || index + 1 == MONO_FACES.len()
+                {
+                    break;
+                }
+                let _ = DeleteObject(mono.into());
+            }
+            ReleaseDC(Some(window), dc);
+        }
+        Fonts {
+            text: font(TEXT_FACE),
+            mono,
+        }
+    }
+
+    fn delete(self) {
+        unsafe {
+            let _ = DeleteObject(self.text.into());
+            let _ = DeleteObject(self.mono.into());
+        }
+    }
+}
+
+/// One line under the chart.
+#[derive(Debug, PartialEq, Clone)]
+struct OutageRow {
+    when: String,
+    duration: String,
+    /// Whether the outage is still inside the selected time range.
+    in_range: bool,
+}
+
+struct State {
+    engine: Engine,
+    /// Top of the latency scale as saved (see `chart_model::scale_bounds`).
+    top: u16,
+    /// Where the logs go; `None` is the Documents folder.
+    log_folder: Option<PathBuf>,
+    range_index: usize,
+    bucket_seconds: u32,
+    chart_width: u32,
+    last_full_update: DateTime<Local>,
+    bars: Vec<Bar>,
+    outage_spans: Vec<OutageSpan>,
+    window_end: DateTime<Local>,
+    hover: Option<(i32, i32)>,
+    tracking_mouse: bool,
+    renderer: Option<ChartRenderer>,
+    render_failed: bool,
+    log_text: String,
+    messages_shown: bool,
+    rows: Vec<OutageRow>,
+    offline: bool,
+    captions: [String; CAPTION_COUNT],
+    dpi: u32,
+}
+
+struct Shell {
+    controls: Controls,
+    tray: Tray,
+    taskbar_created: u32,
+    /// The child that had the keyboard focus when the window was last
+    /// deactivated. Only dialogs restore it on their own.
+    last_focus: Cell<HWND>,
+    panic_reported: Cell<bool>,
+    // Read while drawing, when `state` may be borrowed further up the stack.
+    dark: Cell<bool>,
+    fonts: Cell<Fonts>,
+    hairline: Cell<Rect>,
+    settings_shown: Cell<bool>,
+    /// The settings panel's one-pixel lines, drawn by the main window.
+    rules: Cell<[Rect; MAX_RULES]>,
+    /// The outline of the field for a new address, drawn by the main window.
+    field_frame: Cell<Rect>,
+    /// Whether that field holds text that could not be added.
+    field_invalid: Cell<bool>,
+    /// The settings panel's address rows as they are on show. Borrowed only
+    /// for as long as it takes to copy from or replace.
+    address_views: RefCell<Vec<AddressView>>,
+    /// The button the pointer is over.
+    hot: Cell<HWND>,
+    /// Whether the window is hidden in the notification area. Nothing is
+    /// drawn then, so nothing is kept ready for drawing either.
+    hidden: Cell<bool>,
+    taskbar_light: Cell<bool>,
+    /// The notification-area icon on show: its resource number (0 for the
+    /// program's own icon) and its handle, which is ours to destroy.
+    tray_icon: Cell<(u16, HICON)>,
+    state: RefCell<State>,
+}
+
+thread_local! {
+    /// The one shell of this (UI) thread. Window procedures have no other way
+    /// to reach it that survives a message arriving during window creation.
+    static SHELL: RefCell<Option<Rc<Shell>>> = const { RefCell::new(None) };
+}
+
+fn shell() -> Option<Rc<Shell>> {
+    SHELL.with(|slot| slot.try_borrow().ok().and_then(|shell| shell.clone()))
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn low_word(value: usize) -> u32 {
+    (value & 0xffff) as u32
+}
+
+fn high_word(value: usize) -> u32 {
+    ((value >> 16) & 0xffff) as u32
+}
+
+/// `0xRRGGBB` to GDI's `0x00BBGGRR`.
+fn colorref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xff) << 16) | (rgb & 0xff00) | ((rgb >> 16) & 0xff))
+}
+
+/// What a screen reader is told an address row is: the address, and for a
+/// local one what the tooltip says. The row itself is drawn from its view.
+fn address_name(address: &str, local: bool) -> String {
+    if local {
+        format!("{}, {}, {}", address, LOCAL_TAG, LOCAL_NAME)
+    } else {
+        address.to_string()
+    }
+}
+
+fn set_text(hwnd: HWND, text: &str) {
+    let text = wide(text);
+    unsafe {
+        let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
+    }
+}
+
+fn get_text(hwnd: HWND) -> String {
+    unsafe {
+        let mut text = vec![0u16; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+        let length = GetWindowTextW(hwnd, &mut text).max(0) as usize;
+        String::from_utf16_lossy(&text[..length.min(text.len())])
+    }
+}
+
+fn invalidate(hwnd: HWND) {
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+fn show(hwnd: HWND, visible: bool) {
+    unsafe {
+        let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+    }
+}
+
+fn place(hwnd: HWND, rect: &Rect) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            rect.x,
+            rect.y,
+            rect.width,
+            rect.height,
+            // Without SWP_NOCOPYBITS Windows moves a control by copying its old
+            // pixels. Controls that move and change size together, past one
+            // another, then leave fragments of text and frames behind.
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+        );
+    }
+}
+
+fn client_size(hwnd: HWND) -> (i32, i32) {
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rect);
+    }
+    (rect.right - rect.left, rect.bottom - rect.top)
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    match unsafe { GetDpiForWindow(hwnd) } {
+        0 => USER_DEFAULT_SCREEN_DPI,
+        dpi => dpi,
+    }
+}
+
+fn now_nanos() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0)
+}
+
+fn registry() -> RegKey {
+    RegKey::predef(HKEY_CURRENT_USER)
+}
+
+fn to_rect(rect: &Rect) -> RECT {
+    RECT {
+        left: rect.x,
+        top: rect.y,
+        right: rect.x + rect.width,
+        bottom: rect.y + rect.height,
+    }
+}
+
+/// Fills with a colour through the DC's own brush, so there is no brush
+/// object to keep alive or delete.
+unsafe fn fill(dc: HDC, rect: &RECT, rgb: u32) {
+    SetDCBrushColor(dc, colorref(rgb));
+    FillRect(dc, rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+}
+
+unsafe fn draw_text(dc: HDC, text: &str, mut rect: RECT, rgb: u32, format: DRAW_TEXT_FORMAT) {
+    // An empty vector's pointer is not one DrawTextW may read from, and with
+    // an ellipsis asked for it reads before it looks at the length.
+    if text.is_empty() {
+        return;
+    }
+    let mut text: Vec<u16> = text.encode_utf16().collect();
+    SetTextColor(dc, colorref(rgb));
+    DrawTextW(
+        dc,
+        &mut text,
+        &mut rect,
+        format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+    );
+}
+
+unsafe fn text_width(dc: HDC, text: &str) -> i32 {
+    let text: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+    size.cx
+}
+
+unsafe fn create_child(
+    parent: HWND,
+    instance: HINSTANCE,
+    class: PCWSTR,
+    text: &str,
+    style: u32,
+    id: usize,
+) -> Result<HWND> {
+    let text = wide(text);
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        class,
+        PCWSTR(text.as_ptr()),
+        WINDOW_STYLE(WS_CHILD.0 | style),
+        0,
+        0,
+        0,
+        0,
+        Some(parent),
+        // For a child window this parameter is its control identifier.
+        Some(HMENU(id as *mut c_void)),
+        Some(instance),
+        None,
+    )
+    .context("Failed to create a control")?;
+    Ok(hwnd)
+}
+
+unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
+    let visible = WS_VISIBLE.0;
+    let stop = WS_TABSTOP.0 | WS_GROUP.0;
+    let button = |text: &str, style: u32, id: usize| {
+        create_child(
+            main,
+            instance,
+            w!("BUTTON"),
+            text,
+            BS_OWNERDRAW as u32 | style,
+            id,
+        )
+    };
+    let label = |text: &str, style: u32| {
+        create_child(
+            main,
+            instance,
+            w!("STATIC"),
+            text,
+            SS_OWNERDRAW | WS_GROUP.0 | style,
+            0,
+        )
+    };
+
+    // Creation order is the Tab order: the range choices, the scale choices,
+    // "more actions", then the settings panel when it is open. Within the
+    // two sets of choices only the first is a tab stop: WS_GROUP on it makes
+    // the arrow keys move among the rest.
+    let mut ranges = [HWND::default(); RANGE_COUNT];
+    for (index, control) in ranges.iter_mut().enumerate() {
+        let first = if index == 0 { stop } else { 0 };
+        *control = button(
+            TIME_RANGES[index].label,
+            visible | first,
+            ID_RANGE_FIRST + index,
+        )?;
+    }
+    let mut scales = [HWND::default(); SCALE_COUNT];
+    for (index, control) in scales.iter_mut().enumerate() {
+        let first = if index == 0 { stop } else { 0 };
+        *control = button(SCALE_LABELS[index], visible | first, ID_SCALE_FIRST + index)?;
+    }
+    let more = create_child(
+        main,
+        instance,
+        w!("BUTTON"),
+        MORE_NAME,
+        BS_OWNERDRAW as u32 | visible | stop,
+        ID_MORE,
+    )?;
+    let unit = label("ms", visible)?;
+    // The pointer is all the chart responds to, so it takes no focus.
+    let chart = create_child(
+        main,
+        instance,
+        CHART_CLASS,
+        "Latency chart",
+        visible | WS_GROUP.0,
+        0,
+    )?;
+    let outages = label("", 0)?;
+    // No WS_TABSTOP: it is reference text, reachable with the mouse to copy from.
+    let log = create_child(
+        main,
+        instance,
+        w!("EDIT"),
+        "",
+        (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+        0,
+    )?;
+
+    // The settings panel, again in Tab order: the way back, the field for a
+    // new address and its button, the rows' buttons from the top, "Restore
+    // defaults", "Change". Each is its own group, so Tab reaches every one.
+    let back = button(BACK_NAME, stop, ID_BACK)?;
+    // No border style: the main window draws the outline, in the theme.
+    let field = create_child(
+        main,
+        instance,
+        w!("EDIT"),
+        "",
+        ES_AUTOHSCROLL as u32 | stop,
+        ID_FIELD,
+    )?;
+    // Shown while the field is empty, focused or not.
+    SendMessageW(
+        field,
+        EM_SETCUEBANNER,
+        Some(WPARAM(1)),
+        Some(LPARAM(ADD_CUE.as_ptr() as isize)),
+    );
+    let add = button("Add", stop, ID_ADD)?;
+    let mut removes = [HWND::default(); MAX_ADDRESS_ROWS];
+    for (index, control) in removes.iter_mut().enumerate() {
+        *control = button("Remove", stop, ID_REMOVE_FIRST + index)?;
+    }
+    let restore = button("Restore defaults", stop, ID_RESTORE)?;
+    let change = button("Change", stop, ID_CHANGE)?;
+
+    let title = label("Settings", 0)?;
+    let probes_caption = label("Probe addresses", 0)?;
+    let mut addresses = [HWND::default(); MAX_ADDRESS_ROWS];
+    let mut states = [HWND::default(); MAX_ADDRESS_ROWS];
+    for (address, state) in addresses.iter_mut().zip(states.iter_mut()) {
+        *address = label("", SS_NOTIFY)?;
+        *state = label("", SS_NOTIFY)?;
+    }
+    let hint = label("", 0)?;
+    let folder_caption = label("Log folder", 0)?;
+    let folder = label("", SS_NOTIFY)?;
+    let folder_hint = label("", 0)?;
+
+    let status = label("", visible)?;
+    let loss = label("", visible)?;
+
+    // Never fatal: without it there are only no tooltips.
+    let tips = CreateWindowExW(
+        WS_EX_TOPMOST,
+        TOOLTIPS_CLASSW,
+        PCWSTR::null(),
+        WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        Some(main),
+        None,
+        Some(instance),
+        None,
+    )
+    .unwrap_or_default();
+    if !tips.is_invalid() {
+        for control in std::iter::once(&folder)
+            .chain(addresses.iter())
+            .chain(states.iter())
+        {
+            let mut tool = tool_info(main, *control, std::ptr::null_mut());
+            // An empty text: nothing is shown until there is something to say.
+            let mut empty = [0u16; 1];
+            tool.lpszText = windows::core::PWSTR(empty.as_mut_ptr());
+            SendMessageW(
+                tips,
+                TTM_ADDTOOLW,
+                None,
+                Some(LPARAM(&tool as *const _ as isize)),
+            );
+        }
+    }
+
+    Ok(Controls {
+        main,
+        ranges,
+        scales,
+        more,
+        unit,
+        chart,
+        outages,
+        log,
+        back,
+        title,
+        probes_caption,
+        addresses,
+        states,
+        removes,
+        field,
+        add,
+        hint,
+        restore,
+        folder_caption,
+        folder,
+        change,
+        folder_hint,
+        status,
+        loss,
+        tips,
+    })
+}
+
+/// A tooltip's description of the control it belongs to. The size leaves the
+/// last member out: every version of the common controls accepts that.
+fn tool_info(main: HWND, control: HWND, text: *mut u16) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        cbSize: (std::mem::size_of::<TTTOOLINFOW>() - std::mem::size_of::<*mut c_void>()) as u32,
+        // The tooltip watches the control's own pointer messages.
+        uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+        hwnd: main,
+        uId: control.0 as usize,
+        lpszText: windows::core::PWSTR(text),
+        ..Default::default()
+    }
+}
+
+/// The window procedure of the system's button class, which `button_proc`
+/// stands in front of.
+static BUTTON_PROC: AtomicIsize = AtomicIsize::new(0);
+
+/// Tells the shell when the pointer comes over a button and when it leaves,
+/// which the button itself only shows when Windows draws it.
+unsafe extern "system" fn button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if let Some(shell) = shell() {
+                shell.on_button_pointer(hwnd, msg == WM_MOUSEMOVE);
+            }
+        }));
+    }
+    let original: WNDPROC = std::mem::transmute(BUTTON_PROC.load(Ordering::Relaxed));
+    CallWindowProcW(original, hwnd, msg, wparam, lparam)
+}
+
+/// Whether a file can be made in `folder`: makes one under a name nothing
+/// else uses and deletes it again.
+fn folder_is_writable(folder: &Path) -> bool {
+    let name = format!("contrac-{}-{}.tmp", std::process::id(), now_nanos());
+    let path = folder.join(name);
+    let made = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .is_ok();
+    if made {
+        let _ = std::fs::remove_file(&path);
+    }
+    made
+}
+
+/// One line of a popup menu.
+enum MenuEntry {
+    Item {
+        id: usize,
+        text: &'static str,
+        checked: bool,
+    },
+    Separator,
+}
+
+unsafe fn build_menu(entries: &[MenuEntry]) -> Option<HMENU> {
+    let menu = CreatePopupMenu().ok()?;
+    for entry in entries {
+        let _ = match entry {
+            MenuEntry::Item { id, text, checked } => {
+                let text = wide(text);
+                let flags = if *checked {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()))
+            }
+            MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+        };
+    }
+    Some(menu)
+}
+
+/// Asks for a folder with the system's picker. `None` if the user cancels
+/// or the picker cannot be shown. Modal: the window procedures keep running.
+fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        // Cancelling is reported as an error.
+        dialog.Show(Some(owner)).ok()?;
+        let name = dialog
+            .GetResult()
+            .ok()?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .ok()?;
+        let path = name.to_string().ok();
+        // The caller owns the string the shell allocated.
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        path.map(PathBuf::from)
+    }
+}
+
+impl Shell {
+    /// Runs `action` on the state unless the state is already in use further
+    /// up the call stack. `action` must not call into USER32.
+    fn with_state<R>(&self, action: impl FnOnce(&mut State) -> R) -> Option<R> {
+        self.state
+            .try_borrow_mut()
+            .ok()
+            .map(|mut state| action(&mut state))
+    }
+
+    fn theme(&self) -> &'static Theme {
+        Theme::for_dark(self.dark.get())
+    }
+
+    fn dpi(&self) -> u32 {
+        self.with_state(|state| state.dpi)
+            .unwrap_or(USER_DEFAULT_SCREEN_DPI)
+    }
+
+    /// Moves the keyboard focus, but only inside a window the user is
+    /// already working in: `SetFocus` would otherwise activate the window.
+    fn focus(&self, hwnd: HWND) {
+        self.last_focus.set(hwnd);
+        unsafe {
+            if GetActiveWindow() == self.controls.main {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    // ----- text ---------------------------------------------------------
+
+    /// Adds a line to the messages. A problem also brings the messages into
+    /// view, since nothing else would show that something went wrong.
+    fn app_log_write(&self, message: &str, problem: bool) {
+        let text = self.with_state(|state| {
+            state
+                .log_text
+                .push_str(&utils::log_entry(Local::now(), message));
+            wide(&state.log_text)
+        });
+        if let Some(text) = text {
+            unsafe {
+                let _ = SetWindowTextW(self.controls.log, PCWSTR(text.as_ptr()));
+            }
+            self.scroll_log_to_end();
+        }
+        if problem {
+            self.show_messages(true);
+        }
+    }
+
+    fn scroll_log_to_end(&self) {
+        let log = self.controls.log;
+        let dpi = self.dpi();
+        unsafe {
+            // The scroll bar cannot follow the theme, so it is only there
+            // when there is more text than room.
+            let lines = SendMessageW(log, EM_GETLINECOUNT, None, None).0 as i32;
+            let needed = lines * ui_layout::scale(TEXT_FONT_DIPS + 4, dpi) > client_size(log).1;
+            let _ = ShowScrollBar(log, SB_VERT, needed);
+            SendMessageW(log, WM_VSCROLL, Some(WPARAM(SB_BOTTOM.0 as usize)), None);
+        }
+    }
+
+    /// Sets a control's text only when it differs from what is shown, so the
+    /// timer does not repaint unchanged text.
+    fn set_caption(&self, slot: usize, hwnd: HWND, text: &str) {
+        let changed = self.with_state(|state| {
+            if state.captions[slot] == text {
+                false
+            } else {
+                state.captions[slot] = text.to_string();
+                true
+            }
+        });
+        if changed == Some(true) {
+            set_text(hwnd, text);
+            invalidate(hwnd);
+        }
+    }
+
+    fn show_sample_events(&self, events: SampleEvents) {
+        if let Some(line) = &events.log {
+            self.app_log_write(line, false);
+        }
+        if let Some(message) = events.notification {
+            self.tray.notify(message);
+        }
+        if let Some(line) = &events.problem {
+            self.app_log_write(line, true);
+        }
+    }
+
+    // ----- layout, fonts, theme -----------------------------------------
+
+    fn layout(&self) {
+        let (dpi, messages, rows) =
+            match self.with_state(|state| (state.dpi, state.messages_shown, state.rows.len())) {
+                Some(values) => values,
+                None => return,
+            };
+        let settings = self.settings_shown.get();
+        let (width, height) = client_size(self.controls.main);
+        let panel_rows = if messages { MAX_PANEL_ROWS } else { rows };
+        let layout = ui_layout::layout(width, height, dpi, panel_rows);
+        self.hairline.set(layout.hairline);
+        let controls = &self.controls;
+        for (control, rect) in controls.ranges.iter().zip(layout.ranges.iter()) {
+            place(*control, rect);
+        }
+        for (control, rect) in controls.scales.iter().zip(layout.scales.iter()) {
+            place(*control, rect);
+        }
+        place(controls.unit, &layout.unit);
+        place(controls.more, &layout.more);
+        place(controls.chart, &layout.chart);
+        place(controls.outages, &layout.panel);
+        place(controls.log, &layout.panel);
+        place(controls.status, &layout.status);
+        place(controls.loss, &layout.loss);
+
+        // The settings panel has the whole window to itself.
+        let (address_rows, at_defaults) = self.address_list();
+        let panel = ui_layout::settings_layout(width, height, dpi, address_rows);
+        self.rules.set(panel.rules);
+        self.field_frame.set(panel.field);
+        place(controls.back, &panel.back);
+        place(controls.title, &panel.title);
+        place(controls.probes_caption, &panel.probes_caption);
+        for (index, row) in panel.rows.iter().enumerate() {
+            place(controls.addresses[index], &row.address);
+            place(controls.states[index], &row.state);
+            place(controls.removes[index], &row.remove);
+        }
+        place(controls.add, &panel.add);
+        place(controls.hint, &panel.hint);
+        // Its words line up with everything else at the left; its fill and
+        // its focus mark reach a little into the margin around them.
+        let inset = ui_layout::scale(BUTTON_INSET_DIPS, dpi);
+        let restore = Rect {
+            x: panel.restore.x - inset,
+            width: panel.restore.width + inset,
+            ..panel.restore
+        };
+        place(controls.restore, &restore);
+        place(controls.folder_caption, &panel.folder_caption);
+        place(controls.folder, &panel.folder);
+        place(controls.change, &panel.change);
+        place(controls.folder_hint, &panel.folder_hint);
+        let s = |dips: i32| ui_layout::scale(dips, dpi);
+        // The edit control sits inside the outline, centred vertically.
+        let frame = &panel.field;
+        let text_height = s(FIELD_TEXT_DIPS).min((frame.height - 2).max(0));
+        let inner = Rect {
+            x: frame.x + s(FIELD_INSET_DIPS),
+            y: frame.y + (frame.height - text_height) / 2,
+            width: (frame.width - 2 * s(FIELD_INSET_DIPS)).max(0),
+            height: text_height,
+        };
+        place(controls.field, &inner);
+
+        for control in controls.chart_view() {
+            show(control, !settings);
+        }
+        show(controls.outages, !settings && !messages && rows > 0);
+        show(controls.log, !settings && messages);
+        let always = [
+            controls.back,
+            controls.title,
+            controls.probes_caption,
+            controls.field,
+            controls.add,
+            controls.hint,
+            controls.folder_caption,
+            controls.folder,
+            controls.change,
+            controls.folder_hint,
+        ];
+        for control in always.iter() {
+            show(*control, settings);
+        }
+        for index in 0..MAX_ADDRESS_ROWS {
+            let used = settings && index < address_rows;
+            show(controls.addresses[index], used);
+            show(controls.states[index], used);
+            show(controls.removes[index], used);
+        }
+        // Only when there is something to restore.
+        show(controls.restore, settings && !at_defaults);
+        if messages && !settings {
+            self.scroll_log_to_end();
+        }
+        // One full repaint after everything has moved: the gaps between
+        // controls are erased and every control redraws at its new place.
+        self.redraw_all();
+    }
+
+    fn redraw_all(&self) {
+        unsafe {
+            let _ = RedrawWindow(
+                Some(self.controls.main),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn show_messages(&self, shown: bool) {
+        let changed =
+            self.with_state(|state| std::mem::replace(&mut state.messages_shown, shown) != shown);
+        if changed == Some(true) {
+            self.layout();
+        }
+    }
+
+    fn apply_fonts(&self, fonts: Fonts) {
+        self.fonts.set(fonts);
+        // Only the edit controls draw their own text. An address is typed
+        // in the face the list shows addresses in.
+        let edits = [
+            (self.controls.log, fonts.text),
+            (self.controls.field, fonts.mono),
+        ];
+        for (edit, font) in edits.iter() {
+            unsafe {
+                SendMessageW(
+                    *edit,
+                    WM_SETFONT,
+                    Some(WPARAM(font.0 as usize)),
+                    Some(LPARAM(1)),
+                );
+            }
+        }
+    }
+
+    /// Reads the system app theme and applies it to the title bar and the
+    /// whole client area. Popup menus stay as Windows draws them.
+    fn apply_theme(&self) {
+        let system_dark = settings::apps_use_dark_theme(&registry());
+        let theme_override = std::env::var(ui_theme::THEME_OVERRIDE_VARIABLE).ok();
+        let dark = ui_theme::use_dark(theme_override.as_deref(), system_dark);
+        self.dark.set(dark);
+        // The taskbar has its own light or dark setting, announced the same way.
+        self.taskbar_light
+            .set(settings::taskbar_uses_light_theme(&registry()));
+        self.update_tray_icon();
+        let value = BOOL::from(dark);
+        unsafe {
+            // Needs Windows 10 2004; older builds reject it and keep a light
+            // title bar.
+            let _ = DwmSetWindowAttribute(
+                self.controls.main,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &value as *const BOOL as *const c_void,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+        }
+        self.redraw_all();
+    }
+
+    /// Shows the notification-area icon drawn for the taskbar's theme: the
+    /// "offline" one while an outage is in progress (the rule that turns the
+    /// status line red), the "ok" one otherwise.
+    fn update_tray_icon(&self) {
+        let offline = match self.with_state(|state| state.engine.offline_since().is_some()) {
+            Some(offline) => offline,
+            None => return,
+        };
+        let id = tray::icon_id(self.taskbar_light.get(), offline);
+        let (shown, previous) = self.tray_icon.get();
+        if shown == id {
+            return;
+        }
+        let icon = unsafe { load_tray_icon(id) };
+        if icon.is_invalid() {
+            // Whatever is on show stays.
+            return;
+        }
+        self.tray_icon.set((id, icon));
+        self.tray.set_icon(icon);
+        if !previous.is_invalid() {
+            unsafe {
+                let _ = DestroyIcon(previous);
+            }
+        }
+    }
+
+    fn on_dpi_changed(&self, dpi: u32, suggested: Option<RECT>) {
+        let dpi = if dpi == 0 {
+            USER_DEFAULT_SCREEN_DPI
+        } else {
+            dpi
+        };
+        let old_fonts = self.fonts.get();
+        self.with_state(|state| {
+            state.dpi = dpi;
+            if let Some(renderer) = state.renderer.as_mut() {
+                renderer.set_dpi(dpi as f32);
+            }
+        });
+        self.apply_fonts(Fonts::create(self.controls.main, dpi));
+        old_fonts.delete();
+        if let Some(rect) = suggested {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.controls.main,
+                    None,
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+        // The suggested size can equal the current one, which sends no WM_SIZE.
+        self.layout();
+    }
+
+    // ----- owner-drawn controls -----------------------------------------
+
+    /// `WM_DRAWITEM` for every button and every piece of text outside the
+    /// edit controls. Each fills its own background.
+    fn draw_item(&self, item: &DRAWITEMSTRUCT) {
+        let theme = self.theme();
+        let fonts = self.fonts.get();
+        let controls = &self.controls;
+        let (dc, rect, hwnd) = (item.hDC, item.rcItem, item.hwndItem);
+        let dpi = self.dpi();
+        let s = |dips: i32| ui_layout::scale(dips, dpi);
+        // A button says that it can be pressed without a border: a step of
+        // fill under the pointer, another while it is held down.
+        let state = item.itemState.0;
+        let disabled = state & ODS_DISABLED.0 != 0;
+        let surface = if !controls.is_button(hwnd) || disabled {
+            theme.window
+        } else if state & ODS_SELECTED.0 != 0 {
+            theme.pressed
+        } else if self.hot.get() == hwnd {
+            theme.hover
+        } else {
+            theme.window
+        };
+        // A button's words, dimmer when it cannot be used.
+        let enabled = |colour: u32| if disabled { theme.disabled } else { colour };
+        unsafe {
+            fill(dc, &rect, surface);
+            SetBkMode(dc, TRANSPARENT);
+            let previous_font = SelectObject(dc, fonts.text.into());
+
+            // One of a set of choices: the one in force has brighter text
+            // and an underline, so that it does not rest on a colour.
+            let choice = |label: &str, selected: bool| {
+                let colour = if selected { theme.text } else { theme.muted };
+                draw_text(dc, label, rect, colour, DT_CENTER);
+                if selected {
+                    let width = text_width(dc, label);
+                    let left = (rect.left + rect.right - width) / 2;
+                    let top = rect.bottom - s(5);
+                    let line = RECT {
+                        left,
+                        top,
+                        right: left + width,
+                        bottom: top + s(2).max(1),
+                    };
+                    fill(dc, &line, theme.text);
+                }
+            };
+
+            if let Some(index) = controls.ranges.iter().position(|range| *range == hwnd) {
+                let selected = self.with_state(|state| state.range_index == index) == Some(true);
+                choice(TIME_RANGES[index].label, selected);
+                self.draw_focus(item);
+            } else if let Some(index) = controls.scales.iter().position(|scale| *scale == hwnd) {
+                let selected = self
+                    .with_state(|state| chart_model::selected_scale(state.top) == Some(index))
+                    == Some(true);
+                choice(SCALE_LABELS[index], selected);
+                self.draw_focus(item);
+            } else if hwnd == controls.more {
+                draw_text(dc, MORE_GLYPH, rect, theme.text, DT_CENTER);
+                self.draw_focus(item);
+            } else if hwnd == controls.status {
+                let (text, offline) = self
+                    .with_state(|state| (state.captions[CAPTION_STATUS].clone(), state.offline))
+                    .unwrap_or_default();
+                let mut text_rect = rect;
+                if offline {
+                    // A mark as well as the word "Offline": never colour alone.
+                    let size = s(STATUS_MARK_DIPS);
+                    let top = (rect.top + rect.bottom - size) / 2;
+                    SelectObject(dc, GetStockObject(DC_BRUSH));
+                    SelectObject(dc, GetStockObject(DC_PEN));
+                    SetDCBrushColor(dc, colorref(theme.alarm));
+                    SetDCPenColor(dc, colorref(theme.alarm));
+                    let _ = Ellipse(dc, rect.left, top, rect.left + size, top + size);
+                    text_rect.left += size + s(6);
+                }
+                let colour = if offline { theme.alarm } else { theme.text };
+                draw_text(dc, &text, text_rect, colour, DT_LEFT | DT_END_ELLIPSIS);
+            } else if hwnd == controls.loss {
+                draw_text(dc, &get_text(hwnd), rect, theme.muted, DT_RIGHT);
+            } else if hwnd == controls.outages {
+                let rows = self
+                    .with_state(|state| state.rows.clone())
+                    .unwrap_or_default();
+                SelectObject(dc, fonts.mono.into());
+                let row_height = s(ROW_HEIGHT);
+                // The locale decides how long a time is, so the durations
+                // line up after the longest one.
+                let widest = rows
+                    .iter()
+                    .map(|row| text_width(dc, &row.when))
+                    .max()
+                    .unwrap_or(0);
+                let column = rect.left + widest + s(ROW_COLUMN_GAP_DIPS);
+                for (index, row) in rows.iter().enumerate() {
+                    let top = rect.top + index as i32 * row_height;
+                    if top + row_height > rect.bottom {
+                        break;
+                    }
+                    // Only the newest outage, and only while it is inside
+                    // the time range on show, stands out.
+                    let current = index == 0 && row.in_range;
+                    let when = RECT {
+                        left: rect.left,
+                        top,
+                        right: rect.right,
+                        bottom: top + row_height,
+                    };
+                    let duration = RECT {
+                        left: column,
+                        ..when
+                    };
+                    draw_text(
+                        dc,
+                        &row.when,
+                        when,
+                        if current { theme.text } else { theme.muted },
+                        DT_LEFT,
+                    );
+                    draw_text(
+                        dc,
+                        &row.duration,
+                        duration,
+                        if current { theme.alarm } else { theme.muted },
+                        DT_LEFT,
+                    );
+                }
+            } else if hwnd == controls.folder {
+                // A long path keeps its drive and its last folder.
+                SelectObject(dc, fonts.mono.into());
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    rect,
+                    theme.text,
+                    DT_LEFT | DT_PATH_ELLIPSIS,
+                );
+            } else if hwnd == controls.unit {
+                draw_text(dc, &get_text(hwnd), rect, theme.muted, DT_LEFT);
+            } else if hwnd == controls.probes_caption || hwnd == controls.folder_caption {
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    rect,
+                    theme.muted,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+            } else if hwnd == controls.title {
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    rect,
+                    theme.text,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+            } else if hwnd == controls.hint || hwnd == controls.folder_hint {
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    rect,
+                    theme.alarm,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+            } else if let Some(index) = controls.addresses.iter().position(|row| *row == hwnd) {
+                if let Some(view) = self.address_view(index) {
+                    let address = view.address.to_string();
+                    SelectObject(dc, fonts.mono.into());
+                    draw_text(dc, &address, rect, theme.text, DT_LEFT | DT_END_ELLIPSIS);
+                    if view.local {
+                        let tag = RECT {
+                            left: rect.left + text_width(dc, &address) + s(10),
+                            ..rect
+                        };
+                        SelectObject(dc, fonts.text.into());
+                        draw_text(dc, LOCAL_TAG, tag, theme.muted, DT_LEFT);
+                    }
+                }
+            } else if let Some(index) = controls.states.iter().position(|row| *row == hwnd) {
+                if let Some(view) = self.address_view(index) {
+                    // Red only for an address that is not answering now.
+                    let colour = if view.result == Some(None) {
+                        theme.alarm
+                    } else {
+                        theme.muted
+                    };
+                    let text = RECT {
+                        right: rect.right - s(8),
+                        ..rect
+                    };
+                    draw_text(dc, &view.state_text(), text, colour, DT_RIGHT);
+                }
+            } else if hwnd == controls.back {
+                draw_text(dc, BACK_GLYPH, rect, theme.text, DT_CENTER);
+                self.draw_focus(item);
+            } else if controls.removes.contains(&hwnd) {
+                draw_text(dc, REMOVE_GLYPH, rect, enabled(theme.muted), DT_CENTER);
+                self.draw_focus(item);
+            } else if hwnd == controls.restore {
+                let text = RECT {
+                    left: rect.left + s(BUTTON_INSET_DIPS),
+                    ..rect
+                };
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    text,
+                    theme.muted,
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+                self.draw_focus(item);
+            } else {
+                // "Add" and "Change".
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    rect,
+                    enabled(theme.text),
+                    DT_CENTER | DT_END_ELLIPSIS,
+                );
+                self.draw_focus(item);
+            }
+            SelectObject(dc, previous_font);
+        }
+    }
+
+    /// The standard dotted focus rectangle, which Windows asks for only once
+    /// the keyboard is in use.
+    unsafe fn draw_focus(&self, item: &DRAWITEMSTRUCT) {
+        if item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0 {
+            // It is drawn by XOR; these two colours make that come out as
+            // dots that contrast with any background.
+            SetTextColor(item.hDC, COLORREF(0));
+            SetBkColor(item.hDC, COLORREF(0x00FF_FFFF));
+            let _ = DrawFocusRect(item.hDC, &item.rcItem);
+        }
+    }
+
+    /// `WM_CTLCOLOREDIT` (the field for a new address) and
+    /// `WM_CTLCOLORSTATIC` (the read-only messages, and that field while it
+    /// cannot be used): the theme's colours for an edit control.
+    fn control_colours(&self, dc: HDC, control: HWND) -> LRESULT {
+        let theme = self.theme();
+        let (text, background) = if control != self.controls.field {
+            (theme.text, theme.window)
+        } else if self.field_invalid.get() {
+            (theme.alarm, theme.field)
+        } else {
+            (theme.text, theme.field)
+        };
+        unsafe {
+            SetTextColor(dc, colorref(text));
+            SetBkColor(dc, colorref(background));
+            SetDCBrushColor(dc, colorref(background));
+            LRESULT(GetStockObject(DC_BRUSH).0 as isize)
+        }
+    }
+
+    fn erase_background(&self, dc: HDC) {
+        let theme = self.theme();
+        let (width, height) = client_size(self.controls.main);
+        unsafe {
+            fill(
+                dc,
+                &RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: height,
+                },
+                theme.window,
+            );
+            if !self.settings_shown.get() {
+                fill(dc, &to_rect(&self.hairline.get()), theme.hairline);
+                return;
+            }
+            for rule in self.rules.get().iter().filter(|rule| rule.height > 0) {
+                fill(dc, &to_rect(rule), theme.hairline);
+            }
+            // The field for a new address: a one-pixel outline around its
+            // colour. The outline says what state the field is in: red when
+            // what it holds could not be added, bright while it has the
+            // keyboard, faint otherwise.
+            let frame = self.field_frame.get();
+            if frame.height > 2 {
+                let field = self.controls.field;
+                let border = if self.field_invalid.get() {
+                    theme.alarm
+                } else if GetFocus() == field {
+                    theme.text
+                } else if !IsWindowEnabled(field).as_bool() {
+                    theme.hairline
+                } else {
+                    theme.field_border
+                };
+                let outer = to_rect(&frame);
+                fill(dc, &outer, border);
+                let inner = RECT {
+                    left: outer.left + 1,
+                    top: outer.top + 1,
+                    right: outer.right - 1,
+                    bottom: outer.bottom - 1,
+                };
+                fill(dc, &inner, theme.field);
+            }
+        }
+    }
+
+    /// Has the outline of the field for a new address drawn again.
+    fn redraw_field_frame(&self) {
+        let frame = to_rect(&self.field_frame.get());
+        unsafe {
+            let _ = InvalidateRect(Some(self.controls.main), Some(&frame), true);
+        }
+        invalidate(self.controls.field);
+    }
+
+    /// The pointer came over a button (`over`) or left it.
+    fn on_button_pointer(&self, button: HWND, over: bool) {
+        let hot = self.hot.get();
+        if over && hot != button {
+            self.hot.set(button);
+            invalidate(button);
+            if !hot.is_invalid() {
+                invalidate(hot);
+            }
+            // WM_MOUSELEAVE is only sent to a window that asked for it, and
+            // only once per request.
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: button,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                let _ = TrackMouseEvent(&mut track);
+            }
+        } else if !over && hot == button {
+            self.hot.set(HWND::default());
+            invalidate(button);
+        }
+    }
+
+    fn address_view(&self, index: usize) -> Option<AddressView> {
+        self.address_views
+            .try_borrow()
+            .ok()
+            .and_then(|views| views.get(index).cloned())
+    }
+
+    /// How many addresses the settings panel lists, and whether they are
+    /// exactly the defaults.
+    fn address_list(&self) -> (usize, bool) {
+        let defaults = engine::default_probes();
+        match self.address_views.try_borrow() {
+            Ok(views) => (
+                views.len().max(1),
+                views
+                    .iter()
+                    .map(|view| view.address)
+                    .eq(defaults.iter().copied()),
+            ),
+            Err(_) => (1, true),
+        }
+    }
+
+    // ----- chart ----------------------------------------------------------
+
+    fn invalidate_chart(&self) {
+        invalidate(self.controls.chart);
+    }
+
+    /// Builds the current chart frame and hands it to `draw` with the
+    /// renderer. `None` when there is no renderer or the state is in use.
+    fn with_chart_frame<R>(
+        &self,
+        draw: impl FnOnce(&mut ChartRenderer, &ChartFrame) -> windows::core::Result<R>,
+    ) -> Option<windows::core::Result<R>> {
+        let palette = self.theme().chart;
+        self.with_state(|state| {
+            let frame = ChartFrame {
+                bars: &state.bars,
+                bucket_seconds: state.bucket_seconds,
+                bounds: chart_model::scale_bounds(
+                    state.top,
+                    chart_model::highest_reply(&state.bars),
+                ),
+                times: &LocaleTimes,
+                outages: &state.outage_spans,
+                window_end: state.window_end,
+                palette,
+                hover: state.hover,
+            };
+            state
+                .renderer
+                .as_mut()
+                .map(|renderer| draw(renderer, &frame))
+        })
+        .flatten()
+    }
+
+    fn paint_chart(&self, hwnd: HWND) {
+        let mut paint = PAINTSTRUCT::default();
+        let dc = unsafe { BeginPaint(hwnd, &mut paint) };
+        let result = self.with_chart_frame(|renderer, frame| renderer.render(dc, frame));
+        let drawn = matches!(result, Some(Ok(())));
+        // A persistent failure would otherwise be logged four times a second.
+        let failed = matches!(result, Some(Err(_)));
+        let already_reported = self
+            .with_state(|state| std::mem::replace(&mut state.render_failed, failed))
+            .unwrap_or(true);
+        if !drawn {
+            unsafe { fill(dc, &paint.rcPaint, self.theme().window) };
+        }
+        // EndPaint validates the window;
+        // without it WM_PAINT would be sent again immediately, forever.
+        unsafe {
+            let _ = EndPaint(hwnd, &paint);
+        }
+        if let (Some(Err(error)), false) = (result, already_reported) {
+            self.app_log_write(&format!("Chart drawing issue: {}", error.message()), true);
+        }
+    }
+
+    /// `WM_PRINTCLIENT`: the same drawing, into the DC of whoever asks.
+    fn print_chart(&self, dc: HDC) {
+        let _ = self.with_chart_frame(|renderer, frame| renderer.render(dc, frame));
+    }
+
+    fn on_chart_mouse_move(&self, hwnd: HWND, lparam: LPARAM) {
+        // Signed 16-bit client coordinates: a captured or dragged pointer can
+        // be left of or above the window.
+        let x = (lparam.0 & 0xffff) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
+        let start_tracking = self.with_state(|state| {
+            state.hover = Some((x, y));
+            !std::mem::replace(&mut state.tracking_mouse, true)
+        });
+        if start_tracking == Some(true) {
+            // WM_MOUSELEAVE is only sent to a window that asked for it, and
+            // only once per request.
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            if unsafe { TrackMouseEvent(&mut track) }.is_err() {
+                self.with_state(|state| state.tracking_mouse = false);
+            }
+        }
+        self.invalidate_chart();
+    }
+
+    fn on_chart_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_PAINT => self.paint_chart(hwnd),
+            WM_PRINTCLIENT => self.print_chart(HDC(wparam.0 as *mut c_void)),
+            // The renderer paints every pixel; erasing first would flicker.
+            WM_ERASEBKGND => return Some(LRESULT(1)),
+            WM_SIZE => {
+                let (width, height) = (low_word(lparam.0 as usize), high_word(lparam.0 as usize));
+                self.with_state(|state| {
+                    state.chart_width = width;
+                    if let Some(renderer) = state.renderer.as_mut() {
+                        renderer.resize(width, height);
+                    }
+                });
+                // The bucket length depends on the width.
+                self.refresh(Local::now());
+            }
+            WM_MOUSEMOVE => self.on_chart_mouse_move(hwnd, lparam),
+            WM_MOUSELEAVE => {
+                self.with_state(|state| {
+                    state.hover = None;
+                    state.tracking_mouse = false;
+                });
+                self.invalidate_chart();
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    // ----- actions --------------------------------------------------------
+
+    /// Shows a popup menu and waits for a choice. This runs a modal message
+    /// loop: the window procedures keep being called while the menu is open.
+    fn popup(
+        &self,
+        entries: &[MenuEntry],
+        at: POINT,
+        align: TRACK_POPUP_MENU_FLAGS,
+    ) -> Option<usize> {
+        unsafe {
+            let menu = build_menu(entries)?;
+            let chosen = TrackPopupMenu(
+                menu,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | align,
+                at.x,
+                at.y,
+                None,
+                self.controls.main,
+                None,
+            );
+            let _ = DestroyMenu(menu);
+            Some(chosen.0 as usize).filter(|id| *id != 0)
+        }
+    }
+
+    fn show_more_menu(&self) {
+        let messages = self
+            .with_state(|state| state.messages_shown)
+            .unwrap_or(false);
+        let item = |id, text| MenuEntry::Item {
+            id,
+            text,
+            checked: false,
+        };
+        let entries = [
+            item(MENU_EXPORT, "Export samples"),
+            item(MENU_OPEN_LOGS, "Open logs folder"),
+            item(MENU_RESET, "Reset statistics"),
+            item(MENU_SETTINGS, "Settings"),
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                id: MENU_MESSAGES,
+                text: "Messages",
+                checked: messages,
+            },
+        ];
+        // Under the button, lined up with its right edge.
+        let mut rect = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.controls.more, &mut rect);
+        }
+        let at = POINT {
+            x: rect.right,
+            y: rect.bottom,
+        };
+        match self.popup(&entries, at, TPM_RIGHTALIGN) {
+            Some(MENU_EXPORT) => self.export_samples(),
+            Some(MENU_OPEN_LOGS) => self.open_logs_folder(),
+            Some(MENU_RESET) => {
+                self.with_state(|state| state.engine.reset_stats(now_nanos()));
+                self.refresh(Local::now());
+            }
+            Some(MENU_SETTINGS) => self.show_settings(true),
+            Some(MENU_MESSAGES) => self.show_messages(!messages),
+            _ => {}
+        }
+    }
+
+    fn select_range(&self, index: usize) {
+        self.with_state(|state| state.range_index = index);
+        for range in &self.controls.ranges {
+            invalidate(*range);
+        }
+        self.refresh(Local::now());
+    }
+
+    fn select_scale(&self, index: usize) {
+        let top = SCALE_TOPS[index];
+        let changed = self.with_state(|state| std::mem::replace(&mut state.top, top) != top);
+        if changed != Some(true) {
+            return;
+        }
+        self.report_save(settings::save_top(&registry(), settings::PATH, top));
+        for scale in &self.controls.scales {
+            invalidate(*scale);
+        }
+        self.invalidate_chart();
+    }
+
+    fn report_save(&self, saved: std::io::Result<()>) {
+        if let Err(error) = saved {
+            self.app_log_write(
+                &format!("Registry saving issue: {:?}", anyhow::Error::from(error)),
+                true,
+            );
+        }
+    }
+
+    /// Rebuilds everything that is derived from the samples: the chart's
+    /// buckets and outage bands, the status line and the outage rows.
+    fn refresh(&self, now: DateTime<Local>) {
+        let derived = self.with_state(|state| {
+            state.engine.sort_samples();
+            let range = TIME_RANGES[state.range_index];
+            let bucket = chart_model::bucket_seconds(range.seconds, state.chart_width);
+            let window_end = chart_model::window_end(now, bucket);
+            let bar_count = (range.seconds / bucket) as usize;
+            state.bars = chart_model::bucket_samples(
+                state.engine.counted_samples(),
+                window_end,
+                bucket,
+                bar_count,
+            );
+            state.bucket_seconds = bucket;
+            state.window_end = window_end;
+            state.last_full_update = now;
+
+            let offline_since = state.engine.offline_since();
+            let mut outages: Vec<(DateTime<Local>, DateTime<Local>)> = state
+                .engine
+                .outages()
+                .iter()
+                .map(|outage| (outage.start, outage.end))
+                .collect();
+            if let Some(since) = offline_since {
+                outages.push((since, now));
+            }
+            state.outage_spans = chart_model::outage_spans(&outages, window_end, bucket, bar_count);
+
+            let (from, to) = chart_model::window_nanos(window_end, range.seconds);
+            let stats = state.engine.range_stats(from, to);
+            // By the clock that only runs forwards, like the outage itself.
+            let offline_seconds = state.engine.offline_seconds(Instant::now());
+            let status = engine::status_text(state.engine.last_reply(), offline_seconds, &stats);
+
+            let window_start = window_end - Duration::seconds(range.seconds as i64);
+            let rows: Vec<OutageRow> = state
+                .engine
+                .outages()
+                .iter()
+                .rev()
+                .take(MAX_PANEL_ROWS)
+                .map(|outage| OutageRow {
+                    when: outage.start_text(now, &LocaleTimes),
+                    duration: outage.duration_text(),
+                    in_range: outage.end >= window_start,
+                })
+                .collect();
+            let rows_changed = rows != state.rows;
+            let row_count_changed = rows.len() != state.rows.len();
+            let outages_text = rows
+                .iter()
+                .map(|row| format!("{}   {}", row.when, row.duration))
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            state.rows = rows;
+            state.offline = offline_since.is_some();
+            (
+                status,
+                stats.loss_text(),
+                outages_text,
+                rows_changed,
+                row_count_changed,
+            )
+        });
+        let (status, loss, outages_text, rows_changed, row_count_changed) = match derived {
+            Some(derived) => derived,
+            None => return,
+        };
+        self.set_caption(CAPTION_STATUS, self.controls.status, &status);
+        self.set_caption(CAPTION_LOSS, self.controls.loss, &loss);
+        self.set_caption(CAPTION_OUTAGES, self.controls.outages, &outages_text);
+        if row_count_changed {
+            self.layout();
+        } else if rows_changed {
+            // The same text can still need different emphasis.
+            invalidate(self.controls.outages);
+        }
+        self.invalidate_chart();
+    }
+
+    fn on_timer(&self) {
+        let events = self
+            .with_state(|state| state.engine.poll())
+            .unwrap_or_default();
+        for sample_events in events {
+            self.show_sample_events(sample_events);
+        }
+
+        self.update_tray_icon();
+
+        let now = Local::now();
+        let due = self.with_state(|state| {
+            now > state.last_full_update + Duration::milliseconds(GRAPH_REFRESH_MILLIS)
+        });
+        // Hidden in the notification area there is nobody to draw for. The
+        // engine still records, notifies and saves.
+        if due == Some(true) && !self.hidden.get() {
+            self.refresh(now);
+            if self.settings_shown.get() && self.fill_addresses() {
+                self.layout();
+            }
+        }
+
+        if self.with_state(|state| state.engine.autosave_due(now)) == Some(true) {
+            self.write_timeouts_log();
+        }
+    }
+
+    /// Saves the samples to the log folder, beside the timeouts log.
+    fn write_samples_log(&self) -> bool {
+        let documents = engine::documents_dir().ok();
+        let saved = self.with_state(|state| {
+            let State {
+                engine, log_folder, ..
+            } = state;
+            engine::save_with_fallback(log_folder.as_deref(), documents.as_deref(), |folder| {
+                engine.export_samples(folder)
+            })
+        });
+        let (result, fell_back) = match saved {
+            Some(saved) => saved,
+            None => return false,
+        };
+        if let Some(message) = fell_back {
+            self.app_log_write(&message, true);
+        }
+        match result {
+            Ok(path) => {
+                self.app_log_write(&format!("Saved samples to {}", path.display()), false);
+                true
+            }
+            Err(error) => {
+                self.app_log_write(&format!("error saving samples log {:#}", error), true);
+                false
+            }
+        }
+    }
+
+    fn export_samples(&self) {
+        if self.write_samples_log() {
+            self.tray.notify("Report saved");
+        }
+    }
+
+    fn write_timeouts_log(&self) {
+        let documents = engine::documents_dir().ok();
+        let saved = self.with_state(|state| {
+            let State {
+                engine, log_folder, ..
+            } = state;
+            // If there turns out to be no folder to save to, the save is not
+            // tried again before the next interval.
+            engine.defer_autosave(Local::now());
+            engine::save_with_fallback(log_folder.as_deref(), documents.as_deref(), |folder| {
+                engine.save_timeouts_log(folder, Local::now())
+            })
+        });
+        if let Some((result, fell_back)) = saved {
+            if let Some(message) = fell_back {
+                self.app_log_write(&message, true);
+            }
+            if let Err(error) = result {
+                self.app_log_write(&format!("error saving timesout log {:#?}", error), true);
+            }
+        }
+    }
+
+    fn open_logs_folder(&self) {
+        let chosen = self.with_state(|state| state.log_folder.clone()).flatten();
+        let directory = match chosen
+            .filter(|folder| folder.is_dir())
+            .map(Ok)
+            .unwrap_or_else(engine::documents_dir)
+        {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.app_log_write(
+                    &format!("Could not open the logs folder: {:#}", error),
+                    true,
+                );
+                return;
+            }
+        };
+        let path: Vec<u16> = directory
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let result = unsafe {
+            ShellExecuteW(
+                Some(self.controls.main),
+                w!("open"),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecute reports failure as a value of 32 or less.
+        if result.0 as usize <= 32 {
+            self.app_log_write(&format!("Could not open {}", directory.display()), true);
+        }
+    }
+
+    // ----- settings panel -------------------------------------------------
+
+    /// Gives the whole window to the settings panel, or back to the chart.
+    fn show_settings(&self, shown: bool) {
+        if self.settings_shown.replace(shown) == shown {
+            return;
+        }
+        if shown {
+            self.fill_addresses();
+            self.update_address_controls();
+            self.fill_folder();
+        } else {
+            // What was half typed is dropped, and so is what was wrong.
+            set_text(self.controls.field, "");
+            self.set_hint(None);
+            self.set_folder_hint("");
+        }
+        self.layout();
+        if shown {
+            self.fit_settings();
+        }
+        // The control that had the focus has just been hidden.
+        self.focus(if shown {
+            self.settings_home()
+        } else {
+            self.controls.more
+        });
+    }
+
+    /// Where the keyboard starts in the settings panel: the field for a new
+    /// address, or the way back when the list is full.
+    fn settings_home(&self) -> HWND {
+        let field = self.controls.field;
+        if unsafe { IsWindowEnabled(field) }.as_bool() {
+            field
+        } else {
+            self.controls.back
+        }
+    }
+
+    /// Brings the address rows up to date with the engine: the list itself
+    /// and what each address last answered. Returns whether the list is a
+    /// different one, which needs a new layout.
+    fn fill_addresses(&self) -> bool {
+        let states = match self.with_state(|state| state.engine.probe_states()) {
+            Some(states) => states,
+            None => return false,
+        };
+        let views: Vec<AddressView> = states
+            .into_iter()
+            .map(|(address, result)| AddressView {
+                address,
+                local: engine::is_local(address),
+                result,
+            })
+            .collect();
+        let previous = match self.address_views.try_borrow_mut() {
+            Ok(mut current) => std::mem::replace(&mut *current, views.clone()),
+            Err(_) => return false,
+        };
+        let controls = &self.controls;
+        for (index, view) in views.iter().enumerate().take(MAX_ADDRESS_ROWS) {
+            let before = previous.get(index);
+            if before == Some(view) {
+                continue;
+            }
+            // The words are for WM_GETTEXT and screen readers; `draw_item`
+            // draws from the view. A local address says so with its state.
+            let state = if view.local {
+                format!("{}, {}", LOCAL_TAG, view.state_text())
+            } else {
+                view.state_text()
+            };
+            set_text(controls.states[index], &state);
+            invalidate(controls.states[index]);
+            if before.map(|before| before.address) != Some(view.address) {
+                let address = view.address.to_string();
+                set_text(
+                    controls.addresses[index],
+                    &address_name(&address, view.local),
+                );
+                set_text(controls.removes[index], &format!("Remove {}", address));
+                invalidate(controls.addresses[index]);
+                let tip = if view.local { LOCAL_TIP } else { "" };
+                self.set_tip(controls.addresses[index], tip);
+                self.set_tip(controls.states[index], tip);
+            }
+        }
+        let same_list = previous.len() == views.len()
+            && previous
+                .iter()
+                .zip(views.iter())
+                .all(|(before, now)| before.address == now.address);
+        if !same_list {
+            self.update_address_controls();
+        }
+        !same_list
+    }
+
+    /// The last address cannot be removed and a full list cannot be added to.
+    fn update_address_controls(&self) {
+        let (count, _) = self.address_list();
+        let controls = &self.controls;
+        unsafe {
+            for remove in controls.removes.iter() {
+                let _ = EnableWindow(*remove, count > 1);
+                invalidate(*remove);
+            }
+            let _ = EnableWindow(controls.field, count < MAX_PROBES);
+            let _ = EnableWindow(controls.add, count < MAX_PROBES);
+        }
+        invalidate(controls.add);
+        self.redraw_field_frame();
+    }
+
+    /// Says what is wrong with the address that was typed, in red under the
+    /// field, and turns the field red with it; `None` takes both away.
+    fn set_hint(&self, hint: Option<&'static str>) {
+        let text = hint.unwrap_or("");
+        let marked = self.field_invalid.replace(hint.is_some()) != hint.is_some();
+        if marked || get_text(self.controls.hint) != text {
+            set_text(self.controls.hint, text);
+            invalidate(self.controls.hint);
+            self.redraw_field_frame();
+        }
+    }
+
+    fn set_folder_hint(&self, text: &str) {
+        if get_text(self.controls.folder_hint) != text {
+            set_text(self.controls.folder_hint, text);
+            invalidate(self.controls.folder_hint);
+        }
+    }
+
+    /// The text a control's tooltip shows; none for an empty text.
+    fn set_tip(&self, control: HWND, text: &str) {
+        let tips = self.controls.tips;
+        if tips.is_invalid() {
+            return;
+        }
+        let mut text = wide(text);
+        let tool = tool_info(self.controls.main, control, text.as_mut_ptr());
+        unsafe {
+            SendMessageW(
+                tips,
+                TTM_UPDATETIPTEXTW,
+                None,
+                Some(LPARAM(&tool as *const _ as isize)),
+            );
+        }
+    }
+
+    /// Adds what is in the field to the list. A usable address is probed at
+    /// once and the field is emptied; anything else stays in the field, in
+    /// red, with a line under it that says why, and nothing is saved.
+    fn add_address(&self) {
+        let typed = get_text(self.controls.field);
+        match self.with_state(|state| state.engine.add_probe(&typed)) {
+            Some(Ok(_)) => {
+                set_text(self.controls.field, "");
+                self.set_hint(None);
+                self.address_list_changed();
+            }
+            Some(Err(error)) => self.set_hint(error.hint()),
+            None => {}
+        }
+    }
+
+    fn remove_address(&self, slot: usize) {
+        if self.with_state(|state| state.engine.remove_probe(slot)) == Some(true) {
+            self.address_list_changed();
+        }
+    }
+
+    fn restore_default_probes(&self) {
+        let restored = self.with_state(|state| state.engine.set_probes(engine::default_probes()));
+        if let Some(Ok(())) = restored {
+            self.address_list_changed();
+        }
+    }
+
+    /// After the engine has taken a different list: saves it, shows it, and
+    /// leaves the keyboard on something that is still there.
+    fn address_list_changed(&self) {
+        let probes = match self.with_state(|state| state.engine.probes().to_vec()) {
+            Some(probes) => probes,
+            None => return,
+        };
+        // The defaults are not saved: no value means the defaults.
+        let saved: Vec<String> = probes.iter().map(|probe| probe.to_string()).collect();
+        let value = if probes == engine::default_probes() {
+            None
+        } else {
+            Some(&saved[..])
+        };
+        self.report_save(settings::save_providers(&registry(), settings::PATH, value));
+        self.fill_addresses();
+        self.layout();
+        self.fit_settings();
+        let main = self.controls.main;
+        let usable = |hwnd: HWND| unsafe {
+            hwnd != main
+                && !hwnd.is_invalid()
+                && IsWindowVisible(hwnd).as_bool()
+                && IsWindowEnabled(hwnd).as_bool()
+        };
+        let current = if unsafe { GetActiveWindow() } == main {
+            unsafe { GetFocus() }
+        } else {
+            self.last_focus.get()
+        };
+        if !usable(current) {
+            self.focus(self.settings_home());
+        }
+        // Which addresses count may have changed, and the numbers with it.
+        self.refresh(Local::now());
+    }
+
+    /// Asks for a folder for the logs. One that cannot be written to is
+    /// turned down, with a line that says so, and the logs stay where they
+    /// were. Choosing Documents goes back to saving nothing.
+    fn change_log_folder(&self) {
+        let folder = match pick_folder(self.controls.main) {
+            Some(folder) => folder,
+            None => return,
+        };
+        if !folder_is_writable(&folder) {
+            self.set_folder_hint(FOLDER_NOT_WRITABLE);
+            return;
+        }
+        self.set_folder_hint("");
+        let same = engine::documents_dir().is_ok_and(|documents| {
+            match (
+                std::fs::canonicalize(&folder),
+                std::fs::canonicalize(&documents),
+            ) {
+                (Ok(chosen), Ok(default)) => chosen == default,
+                _ => folder == documents,
+            }
+        });
+        self.set_log_folder(if same { None } else { Some(folder) });
+    }
+
+    fn set_log_folder(&self, folder: Option<PathBuf>) {
+        let changed = self
+            .with_state(|state| std::mem::replace(&mut state.log_folder, folder.clone()) != folder);
+        if changed == Some(true) {
+            let text = folder.as_ref().map(|folder| folder.display().to_string());
+            self.report_save(settings::save_log_folder(
+                &registry(),
+                settings::PATH,
+                text.as_deref(),
+            ));
+        }
+        self.update_crash_folder();
+        self.fill_folder();
+    }
+
+    /// Keeps the crash log beside the other logs (see
+    /// `utils::install_panic_hook`).
+    fn update_crash_folder(&self) {
+        let chosen = self.with_state(|state| state.log_folder.clone()).flatten();
+        utils::set_crash_folder(chosen.or_else(|| engine::documents_dir().ok()));
+    }
+
+    fn fill_folder(&self) {
+        let chosen = self.with_state(|state| state.log_folder.clone()).flatten();
+        let path = match chosen.map(Ok).unwrap_or_else(engine::documents_dir) {
+            Ok(folder) => folder.display().to_string(),
+            // Nothing is chosen and Windows does not say where Documents is.
+            Err(_) => "Documents (not found)".to_string(),
+        };
+        set_text(self.controls.folder, &path);
+        // The row shows a long path with its middle left out.
+        self.set_tip(self.controls.folder, &path);
+        invalidate(self.controls.folder);
+    }
+
+    /// The least height the window may have while the settings panel is
+    /// open: enough for all of it, with the address rows at their shortest.
+    fn settings_min_window_height(&self) -> Option<i32> {
+        let dpi = window_dpi(self.controls.main);
+        let (rows, _) = self.address_list();
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: ui_layout::settings_min_client_height(dpi, rows),
+        };
+        unsafe { AdjustWindowRectExForDpi(&mut rect, MAIN_STYLE, false, WINDOW_EX_STYLE(0), dpi) }
+            .ok()
+            .map(|()| rect.bottom - rect.top)
+    }
+
+    /// Makes the window tall enough for the whole settings panel if it is
+    /// not. From then on `WM_GETMINMAXINFO` keeps it that tall.
+    fn fit_settings(&self) {
+        let main = self.controls.main;
+        let needed = match self.settings_min_window_height() {
+            Some(needed) => needed,
+            None => return,
+        };
+        unsafe {
+            if IsZoomed(main).as_bool() || IsIconic(main).as_bool() {
+                return;
+            }
+            let mut window = RECT::default();
+            let _ = GetWindowRect(main, &mut window);
+            if window.bottom - window.top < needed {
+                let _ = SetWindowPos(
+                    main,
+                    None,
+                    0,
+                    0,
+                    window.right - window.left,
+                    needed,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    // ----- window messages ------------------------------------------------
+
+    /// Minimising sends the window to the notification area. A tray program
+    /// spends nearly all its time there, so it lets go of what only drawing
+    /// needs: the chart's Direct2D resources, and then every page of memory
+    /// Windows can take back until it is touched again.
+    fn hide_to_tray(&self) {
+        unsafe {
+            let _ = ShowWindow(self.controls.main, SW_HIDE);
+        }
+        if self.hidden.replace(true) {
+            return;
+        }
+        let renderer = self.with_state(|state| state.renderer.take());
+        drop(renderer);
+        unsafe {
+            // Both sizes at the maximum mean "trim the working set now".
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+
+    fn restore_from_tray(&self) {
+        if self.hidden.replace(false) {
+            // Ready before the window is on screen, so it opens drawn.
+            self.create_renderer();
+            self.refresh(Local::now());
+        }
+        unsafe {
+            let _ = ShowWindow(self.controls.main, SW_SHOW);
+            let _ = ShowWindow(self.controls.main, SW_RESTORE);
+            let _ = SetForegroundWindow(self.controls.main);
+            let _ = UpdateWindow(self.controls.main);
+            let _ = UpdateWindow(self.controls.chart);
+        }
+    }
+
+    /// Never fatal: without a renderer the chart area stays blank and the
+    /// rest of the window works.
+    fn create_renderer(&self) {
+        let (width, height) = client_size(self.controls.chart);
+        let dpi = window_dpi(self.controls.main);
+        match ChartRenderer::new(width.max(0) as u32, height.max(0) as u32, dpi as f32) {
+            Ok(renderer) => {
+                self.with_state(|state| state.renderer = Some(renderer));
+            }
+            Err(error) => {
+                self.app_log_write(&format!("Chart setup issue: {}", error.message()), true);
+            }
+        }
+    }
+
+    fn on_tray_message(&self, wparam: WPARAM, lparam: LPARAM) {
+        match tray::decode_event(wparam, lparam) {
+            Some(TrayEvent::Restore) => self.restore_from_tray(),
+            Some(TrayEvent::Menu { x, y }) => {
+                // Version 4 reports the anchor, but not on every Windows build
+                // for every input; fall back to the pointer.
+                let mut point = POINT { x, y };
+                if (x, y) == (0, 0) {
+                    unsafe {
+                        let _ = GetCursorPos(&mut point);
+                    }
+                }
+                match self.tray.show_menu(point.x, point.y) {
+                    Some(MenuCommand::SaveSamples) => self.export_samples(),
+                    None => {}
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn on_command(&self, wparam: WPARAM) {
+        let (id, code) = (low_word(wparam.0) as usize, high_word(wparam.0));
+        match (id, code) {
+            // Enter. Owner-drawn buttons are not "push buttons" to the dialog
+            // manager, so it reports a default-button press instead. In the
+            // field Enter adds the address; on a button it presses that
+            // button, except the back arrow: Enter never closes the settings
+            // panel (a click, Esc and Alt+Left do).
+            (ID_ENTER, _) => {
+                let focus = unsafe { GetFocus() };
+                if focus == self.controls.field {
+                    self.add_address();
+                } else if focus != self.controls.back && self.controls.is_button(focus) {
+                    unsafe {
+                        SendMessageW(focus, BM_CLICK, None, None);
+                    }
+                }
+            }
+            // Esc.
+            (ID_ESCAPE, _) => self.show_settings(false),
+            (ID_MORE, BN_CLICKED) => self.show_more_menu(),
+            (ID_SETTINGS, _) => self.show_settings(true),
+            (ID_BACK, BN_CLICKED) => self.show_settings(false),
+            (ID_ADD, BN_CLICKED) => self.add_address(),
+            (ID_RESTORE, BN_CLICKED) => self.restore_default_probes(),
+            (ID_CHANGE, BN_CLICKED) => self.change_log_folder(),
+            (id, BN_CLICKED)
+                if (ID_REMOVE_FIRST..ID_REMOVE_FIRST + MAX_ADDRESS_ROWS).contains(&id) =>
+            {
+                self.remove_address(id - ID_REMOVE_FIRST)
+            }
+            // Typing again takes away what was said about the last attempt.
+            (ID_FIELD, EN_CHANGE) => self.set_hint(None),
+            // The field's outline shows whether it has the keyboard.
+            (ID_FIELD, EN_SETFOCUS) | (ID_FIELD, EN_KILLFOCUS) => self.redraw_field_frame(),
+            (id, BN_CLICKED) if (ID_RANGE_FIRST..ID_RANGE_FIRST + RANGE_COUNT).contains(&id) => {
+                self.select_range(id - ID_RANGE_FIRST)
+            }
+            (id, BN_CLICKED) if (ID_SCALE_FIRST..ID_SCALE_FIRST + SCALE_COUNT).contains(&id) => {
+                self.select_scale(id - ID_SCALE_FIRST)
+            }
+            _ => {}
+        }
+    }
+
+    fn on_main_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        match msg {
+            WM_SIZE => {
+                if wparam.0 as u32 == SIZE_MINIMIZED {
+                    self.hide_to_tray();
+                } else {
+                    self.layout();
+                }
+            }
+            WM_TIMER if wparam.0 == POLL_TIMER_ID => self.on_timer(),
+            WM_COMMAND => self.on_command(wparam),
+            WM_DRAWITEM => {
+                if let Some(item) = unsafe { (lparam.0 as *const DRAWITEMSTRUCT).as_ref() } {
+                    self.draw_item(item);
+                }
+                return Some(LRESULT(1));
+            }
+            WM_ERASEBKGND => {
+                self.erase_background(HDC(wparam.0 as *mut c_void));
+                return Some(LRESULT(1));
+            }
+            // A read-only edit control asks with the "static" message.
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT => {
+                let (dc, control) = (HDC(wparam.0 as *mut c_void), HWND(lparam.0 as *mut c_void));
+                return Some(self.control_colours(dc, control));
+            }
+            tray::WM_TRAY => self.on_tray_message(wparam, lparam),
+            WM_GETMINMAXINFO => {
+                // While the settings panel is open the window cannot be made
+                // too short for it.
+                let info = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() };
+                match (
+                    info,
+                    self.settings_shown.get(),
+                    self.settings_min_window_height(),
+                ) {
+                    (Some(info), true, Some(least)) => {
+                        info.ptMinTrackSize.y = info.ptMinTrackSize.y.max(least);
+                    }
+                    _ => return None,
+                }
+            }
+            WM_DPICHANGED => {
+                let suggested = unsafe { (lparam.0 as *const RECT).as_ref() }.copied();
+                self.on_dpi_changed(low_word(wparam.0), suggested);
+            }
+            WM_SETTINGCHANGE => {
+                let setting = PCWSTR(lparam.0 as *const u16);
+                if !setting.is_null()
+                    && unsafe { setting.to_string() }.ok().as_deref() == Some("ImmersiveColorSet")
+                {
+                    self.apply_theme();
+                }
+                return None;
+            }
+            WM_ACTIVATE => {
+                if low_word(wparam.0) == WA_INACTIVE {
+                    let focus = unsafe { GetFocus() };
+                    if unsafe { IsChild(hwnd, focus) }.as_bool() {
+                        self.last_focus.set(focus);
+                    }
+                }
+                return None;
+            }
+            WM_SETFOCUS => unsafe {
+                let _ = SetFocus(Some(self.last_focus.get()));
+            },
+            WM_CLOSE => {
+                self.write_timeouts_log();
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+            WM_DESTROY => {
+                self.tray.remove();
+                // The renderer must go before its window does.
+                let renderer = self.with_state(|state| state.renderer.take());
+                drop(renderer);
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), POLL_TIMER_ID);
+                    PostQuitMessage(0);
+                }
+            }
+            _ if msg == self.taskbar_created => {
+                // Explorer restarted and forgot every icon.
+                self.tray.add();
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
+    }
+
+    /// A panic must not unwind into USER32. Say so once in the messages; the
+    /// message that failed gets default handling.
+    fn report_panic(&self) {
+        if !self.panic_reported.replace(true) {
+            let _ = catch_unwind(AssertUnwindSafe(|| {
+                self.app_log_write("Internal error while handling a window message", true);
+            }));
+        }
+    }
+
+    /// Reads the saved settings. Anything unreadable or malformed falls back
+    /// to its default and says so in the messages.
+    fn load_settings(&self) {
+        let root = registry();
+        let mut problems: Vec<String> = Vec::new();
+        let top = settings::load_top(&root, settings::PATH).unwrap_or_else(|error| {
+            problems.push(error.to_string());
+            settings::DEFAULT_TOP
+        });
+        let probes = match settings::load_providers(&root, settings::PATH) {
+            Ok(None) => None,
+            Ok(Some(saved)) => {
+                let probes = engine::parse_probes(&saved);
+                if probes.is_none() {
+                    problems.push(
+                        "the saved probe addresses are not one to eight different IP addresses; using the defaults"
+                            .to_string(),
+                    );
+                }
+                probes
+            }
+            Err(error) => {
+                problems.push(error.to_string());
+                None
+            }
+        };
+        let log_folder = settings::load_log_folder(&root, settings::PATH).unwrap_or_else(|error| {
+            problems.push(error.to_string());
+            None
+        });
+        self.with_state(|state| {
+            state.top = top;
+            state.log_folder = log_folder.map(PathBuf::from);
+            if let Some(probes) = probes {
+                // Cannot be refused: nothing has been sampled yet.
+                let _ = state.engine.set_probes(probes);
+            }
+        });
+        self.update_crash_folder();
+        for problem in problems {
+            self.app_log_write(&format!("Registry loading issue: {}", problem), true);
+        }
+    }
+
+    /// Fills the window in the order the messages have always shown: the
+    /// startup line, any registry problem, then "Running".
+    fn start(&self) {
+        let startup = utils::startup_message();
+        self.with_state(|state| state.log_text = startup.clone());
+        set_text(self.controls.log, &startup);
+        self.load_settings();
+
+        self.create_renderer();
+        self.refresh(Local::now());
+        self.app_log_write("Running", false);
+    }
+}
+
+type Handler = fn(&Shell, HWND, u32, WPARAM, LPARAM) -> Option<LRESULT>;
+
+fn dispatch(handler: Handler, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let handled = catch_unwind(AssertUnwindSafe(|| {
+        shell().and_then(|shell| handler(&shell, hwnd, msg, wparam, lparam))
+    }));
+    match handled {
+        Ok(Some(result)) => result,
+        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        Err(_) => {
+            if let Some(shell) = shell() {
+                shell.report_panic();
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+    }
+}
+
+unsafe extern "system" fn main_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    dispatch(Shell::on_main_message, hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn chart_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    dispatch(Shell::on_chart_message, hwnd, msg, wparam, lparam)
+}
+
+unsafe fn load_icon(instance: HINSTANCE, size: i32, flags: IMAGE_FLAGS) -> HICON {
+    LoadImageW(
+        Some(instance),
+        w!("MAINICON"),
+        IMAGE_ICON,
+        size,
+        size,
+        flags | LR_SHARED,
+    )
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
+/// One of the notification-area icons, at the size the taskbar draws them.
+/// Not shared: a shared icon is cached at whatever size was asked for first.
+unsafe fn load_tray_icon(id: u16) -> HICON {
+    let instance: HINSTANCE = match GetModuleHandleW(None) {
+        Ok(module) => module.into(),
+        Err(_) => return HICON::default(),
+    };
+    let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+    // A resource number travels in place of the pointer to a name.
+    let resource = PCWSTR(id as usize as *const u16);
+    LoadImageW(
+        Some(instance),
+        resource,
+        IMAGE_ICON,
+        size,
+        size,
+        IMAGE_FLAGS(0),
+    )
+    .map(|handle| HICON(handle.0))
+    .unwrap_or_default()
+}
+
+unsafe fn register_classes(
+    instance: HINSTANCE,
+    large_icon: HICON,
+    small_icon: HICON,
+) -> Result<()> {
+    let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+    // No class background brush for either: the main window erases itself in
+    // the theme's colour and the chart paints every pixel.
+    let main = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(main_proc),
+        hInstance: instance,
+        hIcon: large_icon,
+        hIconSm: small_icon,
+        hCursor: cursor,
+        lpszClassName: MAIN_CLASS,
+        ..Default::default()
+    };
+    let chart = WNDCLASSEXW {
+        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+        lpfnWndProc: Some(chart_proc),
+        hInstance: instance,
+        hCursor: cursor,
+        lpszClassName: CHART_CLASS,
+        ..Default::default()
+    };
+    if RegisterClassExW(&main) == 0 || RegisterClassExW(&chart) == 0 {
+        return Err(anyhow!("Failed to register the window classes"));
+    }
+    Ok(())
+}
+
+/// Sizes the window so its client area is the initial size at the DPI of the
+/// monitor it opened on.
+unsafe fn size_initial_window(main: HWND, dpi: u32) {
+    let (width, height) = ui_layout::INITIAL_CLIENT_SIZE;
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: ui_layout::scale(width, dpi),
+        bottom: ui_layout::scale(height, dpi),
+    };
+    if AdjustWindowRectExForDpi(&mut rect, MAIN_STYLE, false, WINDOW_EX_STYLE(0), dpi).is_ok() {
+        let _ = SetWindowPos(
+            main,
+            None,
+            0,
+            0,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
+// WS_CLIPCHILDREN: the window's own background erase must not paint over the
+// chart, which Direct2D presents outside WM_PAINT's clipping.
+const MAIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHILDREN.0);
+
+/// Builds the window, starts the pingers and runs the message loop until the
+/// window is closed.
+pub fn run(engine: Engine) -> Result<()> {
+    unsafe {
+        // The folder picker is a COM object and ShellExecuteW may hand the
+        // folder to a COM shell extension; both need a single-threaded
+        // apartment. Direct2D does not care.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        let instance: HINSTANCE = GetModuleHandleW(None).context("Failed to init app")?.into();
+        let large_icon = load_icon(instance, 0, LR_DEFAULTSIZE);
+        let small_icon = load_icon(instance, GetSystemMetrics(SM_CXSMICON), IMAGE_FLAGS(0));
+        register_classes(instance, large_icon, small_icon)?;
+
+        let main = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            MAIN_CLASS,
+            WINDOW_TITLE,
+            MAIN_STYLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .context("Failed to build UI")?;
+        let dpi = window_dpi(main);
+        let controls = create_controls(main, instance).context("Failed to build UI")?;
+        let fonts = Fonts::create(main, dpi);
+
+        let now = Local::now();
+        let shell = Rc::new(Shell {
+            controls,
+            tray: Tray::new(main, small_icon, large_icon),
+            taskbar_created: tray::taskbar_created_message(),
+            last_focus: Cell::new(controls.ranges[0]),
+            panic_reported: Cell::new(false),
+            dark: Cell::new(false),
+            fonts: Cell::new(fonts),
+            hairline: Cell::new(Rect::default()),
+            settings_shown: Cell::new(false),
+            rules: Cell::new([Rect::default(); MAX_RULES]),
+            field_frame: Cell::new(Rect::default()),
+            field_invalid: Cell::new(false),
+            address_views: RefCell::new(Vec::new()),
+            hot: Cell::new(HWND::default()),
+            hidden: Cell::new(false),
+            taskbar_light: Cell::new(false),
+            tray_icon: Cell::new((0, HICON::default())),
+            state: RefCell::new(State {
+                engine,
+                top: settings::DEFAULT_TOP,
+                log_folder: None,
+                range_index: 0,
+                bucket_seconds: 1,
+                chart_width: 0,
+                last_full_update: now,
+                bars: Vec::new(),
+                outage_spans: Vec::new(),
+                window_end: chart_model::window_end(now, 1),
+                hover: None,
+                tracking_mouse: false,
+                renderer: None,
+                render_failed: false,
+                log_text: String::new(),
+                messages_shown: false,
+                rows: Vec::new(),
+                offline: false,
+                captions: Default::default(),
+                dpi,
+            }),
+        });
+        SHELL.with(|slot| *slot.borrow_mut() = Some(shell.clone()));
+
+        // Every button reports the pointer, for its fill (see `button_proc`).
+        for button in controls.buttons() {
+            let original =
+                SetWindowLongPtrW(button, GWLP_WNDPROC, button_proc as *const () as isize);
+            BUTTON_PROC.store(original, Ordering::Relaxed);
+        }
+        if !controls.tips.is_invalid() {
+            // Wide enough for the sentence about local addresses on two
+            // lines; a long path wraps instead of running off the screen.
+            let width = ui_layout::scale(320, dpi) as isize;
+            SendMessageW(controls.tips, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(width)));
+        }
+
+        shell.apply_fonts(fonts);
+        // Rounded corners are the Windows 11 default; asking is harmless and
+        // fails cleanly on Windows 10 and Server 2022.
+        let corners = DWMWCP_ROUND;
+        let _ = DwmSetWindowAttribute(
+            main,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &corners as *const _ as *const c_void,
+            std::mem::size_of_val(&corners) as u32,
+        );
+        shell.apply_theme();
+        size_initial_window(main, dpi);
+        shell.layout();
+        shell.start();
+
+        shell.tray.add();
+        if SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) == 0 {
+            return Err(anyhow!("Failed to start the polling timer"));
+        }
+        // As whoever started the program asked (normally: shown and active).
+        // A launcher that asks for "shown, not activated" gets that, so the
+        // window never takes the keyboard from what the user is doing. The
+        // focus goes to a control when the window is activated (WM_SETFOCUS).
+        let _ = ShowWindow(main, SW_SHOWDEFAULT);
+
+        shell.with_state(|state| state.engine.spawn_pingers());
+
+        let mut message = MSG::default();
+        // 0 is WM_QUIT and -1 an error; either way the loop is over.
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            // Alt+Left goes back, as it does wherever there is a back arrow.
+            if message.message == WM_SYSKEYDOWN
+                && message.wParam.0 == VK_LEFT.0 as usize
+                && shell.settings_shown.get()
+            {
+                shell.show_settings(false);
+                continue;
+            }
+            // Gives the plain window a dialog's Tab, arrow, Enter and Esc handling.
+            if !IsDialogMessageW(main, &message).as_bool() {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+
+        SHELL.with(|slot| slot.borrow_mut().take());
+        shell.fonts.get().delete();
+    }
+    Ok(())
+}

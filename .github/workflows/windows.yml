@@ -1,0 +1,56 @@
+name: Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main, master]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: 'Optional Store version override (four components, final component 0; defaults to manifest)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUST_TARGET: x86_64-pc-windows-msvc
+      PACKAGE_ARCHITECTURE: x64
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { throw "Rust toolchain installation failed ($LASTEXITCODE)." }
+          rustup default stable
+          if ($LASTEXITCODE -ne 0) { throw "Selecting stable Rust failed ($LASTEXITCODE)." }
+      - name: Test
+        run: cargo test --locked --target $env:RUST_TARGET
+      - name: Build release
+        run: cargo build --locked --release --target $env:RUST_TARGET
+      - name: Package unsigned Store MSIX
+        run: |
+          $parameters = @{ Architecture = $env:PACKAGE_ARCHITECTURE }
+          if ($env:PACKAGE_VERSION) { $parameters.Version = $env:PACKAGE_VERSION }
+          ./msix/package.ps1 @parameters
+      - name: Upload Store package and executable
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: contrac-windows-x64
+          path: |
+            target/msix/*.msix
+            target/msix/dependencies-*.json
+            target/x86_64-pc-windows-msvc/release/contrac.exe
+          if-no-files-found: error

@@ -1,0 +1,69 @@
+name: Prepare release candidate
+
+on:
+  workflow_call:
+    inputs:
+      package_version:
+        required: true
+        type: string
+      publish:
+        default: false
+        type: boolean
+  workflow_dispatch:
+    inputs:
+      package_version:
+        description: 'Candidate Store version, above current and pending submissions (for example 1.8.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GH_PROMPT_DISABLED: '1'
+  GIT_TERMINAL_PROMPT: '0'
+
+jobs:
+  prepare:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+    env:
+      PACKAGE_VERSION: ${{ inputs.package_version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install build and audit tools
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $config = Get-Content ./msix/release-config.json -Raw | ConvertFrom-Json
+          rustup toolchain install $config.rustVersion --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed.' }
+          rustup default $config.rustVersion
+          if ($LASTEXITCODE -ne 0) { throw 'Rust selection failed.' }
+          cargo install cargo-audit --version 0.22.2 --locked
+          if ($LASTEXITCODE -ne 0) { throw 'Audit tool installation failed.' }
+      - name: Test, audit and prepare unsigned assets
+        run: ./msix/prepare-release.ps1 -Version $env:PACKAGE_VERSION
+      - name: Retain candidate and provenance
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: contrac-release-candidate-${{ github.run_id }}
+          path: target/releases/**
+          if-no-files-found: error
+      - name: Publish the exact candidate to GitHub
+        if: inputs.publish && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $candidates = @(Get-ChildItem "target/releases/$env:PACKAGE_VERSION" -Filter release.json -Recurse)
+          if ($candidates.Count -ne 1) { throw 'Expected one prepared candidate.' }
+          ./msix/publish-release.ps1 -CandidateDirectory $candidates[0].DirectoryName -Publish
+      - name: Record promotion boundary
+        if: ${{ !inputs.publish }}
+        run: |
+          'Candidate prepared only. No GitHub Release or Store submission was created.' >> $env:GITHUB_STEP_SUMMARY
+          'Next: publish GitHub assets, verify downloads, retain a snapshot, then submit to Store. Provenance is automatic; no additional human sign-off.' >> $env:GITHUB_STEP_SUMMARY
