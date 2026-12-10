@@ -71,7 +71,7 @@ function Invoke-HostedStoreApi {
     )
     if ($Kind -ne 'Submission' -and $Phase -ne 'Submit') { throw 'This phase cannot mutate the Store.' }
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:GITHUB_REF -cne 'refs/heads/main') { throw 'Store operations require the trusted main workflow.' }
-    $client = New-StoreHttpClient
+    $client = New-StoreHttpClient -TimeoutSeconds 120
     $assertion = $null
     $token = $null
     try {
@@ -401,7 +401,8 @@ if ($Phase -eq 'Submit') {
         return
     }
     if ($checkpoint.Stage -in @('CommitRequested', 'CommitAccepted')) { throw 'Commit outcome remains uncertain; monitor without replaying commit.' }
-    if ($checkpoint.Stage -eq 'Uploaded') {
+    if ($checkpoint.Stage -eq 'Uploaded' -or
+        ($checkpoint.Stage -eq 'MetadataRequested' -and (Get-SettingsHash $submission) -ceq $deployment.payload.baselineSettingsHash)) {
         if ((Get-SettingsHash $submission) -cne $deployment.payload.baselineSettingsHash) { throw 'Draft settings changed before metadata update.' }
         $submission.listings.($config.locale).baseListing.releaseNotes = $config.releaseNotes
         if ((Get-SettingsHash $submission) -cne $deployment.payload.expectedSettingsHash) { throw 'Release notes differ from the recorded deployment.' }
