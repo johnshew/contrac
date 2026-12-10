@@ -26,7 +26,8 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -45,7 +46,9 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+use windows::Win32::System::Threading::{
+    CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
+};
 use windows::Win32::UI::Controls::{
     ShowScrollBar, DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS,
     ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
@@ -71,6 +74,7 @@ use crate::chart_d2d::{ChartFrame, ChartRenderer};
 use crate::chart_model::{self, Bar, OutageSpan, SCALE_LABELS, SCALE_TOPS, TIME_RANGES};
 use crate::engine::{self, Engine, SampleEvents, MAX_PROBES};
 use crate::settings;
+use crate::startup::{self, StartupState};
 use crate::tray::{self, MenuCommand, Tray, TrayEvent};
 use crate::ui_layout::{
     self, Rect, MAX_ADDRESS_ROWS, MAX_PANEL_ROWS, MAX_RULES, RANGE_COUNT, ROW_HEIGHT, SCALE_COUNT,
@@ -82,6 +86,55 @@ use crate::utils;
 const WINDOW_TITLE: PCWSTR = w!("Connection Tracker");
 const MAIN_CLASS: PCWSTR = w!("ContracMainWindow");
 const CHART_CLASS: PCWSTR = w!("ContracChart");
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\Vivitap.Contrac.SingleInstance");
+const SHOW_EXISTING_MESSAGE: PCWSTR = w!("Vivitap.Contrac.Show");
+
+/// Holds the per-user single-instance mutex for the lifetime of the process.
+pub struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn show_existing_message() -> u32 {
+    unsafe { RegisterWindowMessageW(SHOW_EXISTING_MESSAGE) }
+}
+
+/// Ensures only one instance runs per user session. If another instance is
+/// already running, signals it to restore and focus its main window and
+/// returns `None` so this process can exit cleanly.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let handle = match CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX) {
+            Ok(handle) => handle,
+            // If mutex creation unexpectedly fails, allow launching rather than silently dying.
+            Err(_) => return Some(SingleInstanceGuard(HANDLE::default())),
+        };
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(MAIN_CLASS, PCWSTR::null()).unwrap_or_default();
+            if !existing.is_invalid() {
+                let mut pid = 0u32;
+                let _ = GetWindowThreadProcessId(existing, Some(&mut pid));
+                if pid != 0 {
+                    let _ = AllowSetForegroundWindow(pid);
+                }
+                let msg = show_existing_message();
+                if msg != 0 {
+                    let _ = PostMessageW(Some(existing), msg, WPARAM(0), LPARAM(0));
+                }
+            }
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
+    }
+}
 
 const POLL_TIMER_ID: usize = 1;
 const POLL_MILLIS: u32 = 300;
@@ -102,6 +155,8 @@ const ID_BACK: usize = 231;
 const ID_RESTORE: usize = 232;
 const ID_CHANGE: usize = 233;
 const ID_ADD: usize = 234;
+const ID_STARTUP_TOGGLE: usize = 235;
+const ID_TRAY_TOGGLE: usize = 236;
 /// The field a new address is typed into.
 const ID_FIELD: usize = 241;
 /// One per address row: takes that address off the list.
@@ -181,6 +236,12 @@ struct Controls {
     change: HWND,
     /// What is wrong with the folder that was chosen.
     folder_hint: HWND,
+    startup_caption: HWND,
+    startup_label: HWND,
+    startup_toggle: HWND,
+    tray_label: HWND,
+    tray_toggle: HWND,
+    startup_hint: HWND,
     status: HWND,
     loss: HWND,
     /// The one tooltip window, or nothing if it could not be made.
@@ -190,7 +251,15 @@ struct Controls {
 impl Controls {
     /// Every button the shell draws.
     fn buttons(&self) -> Vec<HWND> {
-        let mut buttons = vec![self.more, self.back, self.add, self.restore, self.change];
+        let mut buttons = vec![
+            self.more,
+            self.back,
+            self.add,
+            self.restore,
+            self.change,
+            self.startup_toggle,
+            self.tray_toggle,
+        ];
         buttons.extend_from_slice(&self.ranges);
         buttons.extend_from_slice(&self.scales);
         buttons.extend_from_slice(&self.removes);
@@ -309,6 +378,10 @@ struct State {
     top: u16,
     /// Where the logs go; `None` is the Documents folder.
     log_folder: Option<PathBuf>,
+    /// Whether to start hidden in the system tray without showing the main window.
+    start_minimized: bool,
+    /// Current OS run-at-startup state.
+    startup_state: StartupState,
     range_index: usize,
     bucket_seconds: u32,
     chart_width: u32,
@@ -332,6 +405,7 @@ struct Shell {
     controls: Controls,
     tray: Tray,
     taskbar_created: u32,
+    show_existing: u32,
     /// The child that had the keyboard focus when the window was last
     /// deactivated. Only dialogs restore it on their own.
     last_focus: Cell<HWND>,
@@ -634,6 +708,8 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     }
     let restore = button("Restore defaults", stop, ID_RESTORE)?;
     let change = button("Change", stop, ID_CHANGE)?;
+    let startup_toggle = button("Off", stop, ID_STARTUP_TOGGLE)?;
+    let tray_toggle = button("Off", stop, ID_TRAY_TOGGLE)?;
 
     let title = label("Settings", 0)?;
     let probes_caption = label("Probe addresses", 0)?;
@@ -647,6 +723,10 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     let folder_caption = label("Log folder", 0)?;
     let folder = label("", SS_NOTIFY)?;
     let folder_hint = label("", 0)?;
+    let startup_caption = label("Startup", 0)?;
+    let startup_label = label("Start with Windows", 0)?;
+    let tray_label = label("Start in system tray", 0)?;
+    let startup_hint = label("", 0)?;
 
     let status = label("", visible)?;
     let loss = label("", visible)?;
@@ -708,6 +788,12 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         folder,
         change,
         folder_hint,
+        startup_caption,
+        startup_label,
+        startup_toggle,
+        tray_label,
+        tray_toggle,
+        startup_hint,
         status,
         loss,
         tips,
@@ -970,6 +1056,12 @@ impl Shell {
         place(controls.folder, &panel.folder);
         place(controls.change, &panel.change);
         place(controls.folder_hint, &panel.folder_hint);
+        place(controls.startup_caption, &panel.startup_caption);
+        place(controls.startup_label, &panel.startup_label);
+        place(controls.startup_toggle, &panel.startup_toggle);
+        place(controls.tray_label, &panel.tray_label);
+        place(controls.tray_toggle, &panel.tray_toggle);
+        place(controls.startup_hint, &panel.startup_hint);
         let s = |dips: i32| ui_layout::scale(dips, dpi);
         // The edit control sits inside the outline, centred vertically.
         let frame = &panel.field;
@@ -998,6 +1090,12 @@ impl Shell {
             controls.folder,
             controls.change,
             controls.folder_hint,
+            controls.startup_caption,
+            controls.startup_label,
+            controls.startup_toggle,
+            controls.tray_label,
+            controls.tray_toggle,
+            controls.startup_hint,
         ];
         for control in always.iter() {
             show(*control, settings);
@@ -1283,7 +1381,10 @@ impl Shell {
                 );
             } else if hwnd == controls.unit {
                 draw_text(dc, &get_text(hwnd), rect, theme.muted, DT_LEFT);
-            } else if hwnd == controls.probes_caption || hwnd == controls.folder_caption {
+            } else if hwnd == controls.probes_caption
+                || hwnd == controls.folder_caption
+                || hwnd == controls.startup_caption
+            {
                 draw_text(
                     dc,
                     &get_text(hwnd),
@@ -1291,7 +1392,10 @@ impl Shell {
                     theme.muted,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
-            } else if hwnd == controls.title {
+            } else if hwnd == controls.title
+                || hwnd == controls.startup_label
+                || hwnd == controls.tray_label
+            {
                 draw_text(
                     dc,
                     &get_text(hwnd),
@@ -1299,7 +1403,10 @@ impl Shell {
                     theme.text,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
-            } else if hwnd == controls.hint || hwnd == controls.folder_hint {
+            } else if hwnd == controls.hint
+                || hwnd == controls.folder_hint
+                || hwnd == controls.startup_hint
+            {
                 draw_text(
                     dc,
                     &get_text(hwnd),
@@ -1703,7 +1810,16 @@ impl Shell {
     }
 
     fn select_range(&self, index: usize) {
-        self.with_state(|state| state.range_index = index);
+        let changed =
+            self.with_state(|state| std::mem::replace(&mut state.range_index, index) != index);
+        if changed != Some(true) {
+            return;
+        }
+        self.report_save(settings::save_time_range(
+            &registry(),
+            settings::PATH,
+            TIME_RANGES[index].seconds,
+        ));
         for range in &self.controls.ranges {
             invalidate(*range);
         }
@@ -1950,11 +2066,13 @@ impl Shell {
             self.fill_addresses();
             self.update_address_controls();
             self.fill_folder();
+            self.refresh_startup_controls();
         } else {
             // What was half typed is dropped, and so is what was wrong.
             set_text(self.controls.field, "");
             self.set_hint(None);
             self.set_folder_hint("");
+            self.set_startup_hint("");
         }
         self.layout();
         if shown {
@@ -2071,6 +2189,75 @@ impl Shell {
             set_text(self.controls.folder_hint, text);
             invalidate(self.controls.folder_hint);
         }
+    }
+
+    fn set_startup_hint(&self, text: &str) {
+        if get_text(self.controls.startup_hint) != text {
+            set_text(self.controls.startup_hint, text);
+            invalidate(self.controls.startup_hint);
+        }
+    }
+
+    fn refresh_startup_controls(&self) {
+        let state = startup::query();
+        let start_minimized = self
+            .with_state(|s| {
+                s.startup_state = state;
+                s.start_minimized
+            })
+            .unwrap_or(false);
+        set_text(self.controls.startup_toggle, state.label());
+        unsafe {
+            let _ = EnableWindow(self.controls.startup_toggle, state.can_toggle());
+        }
+        invalidate(self.controls.startup_toggle);
+        self.set_startup_hint(state.hint().unwrap_or(""));
+
+        set_text(
+            self.controls.tray_toggle,
+            if start_minimized { "On" } else { "Off" },
+        );
+        invalidate(self.controls.tray_toggle);
+    }
+
+    fn toggle_startup(&self) {
+        let current = self
+            .with_state(|state| state.startup_state)
+            .unwrap_or(StartupState::Disabled);
+        if !current.can_toggle() {
+            return;
+        }
+        match startup::set_enabled(!current.is_enabled()) {
+            Ok(next) => {
+                self.with_state(|state| state.startup_state = next);
+                set_text(self.controls.startup_toggle, next.label());
+                unsafe {
+                    let _ = EnableWindow(self.controls.startup_toggle, next.can_toggle());
+                }
+                invalidate(self.controls.startup_toggle);
+                self.set_startup_hint(next.hint().unwrap_or(""));
+            }
+            Err(error) => {
+                self.set_startup_hint(&format!("Could not update startup setting: {}", error));
+            }
+        }
+    }
+
+    fn toggle_start_minimized(&self) {
+        let next = match self.with_state(|state| {
+            state.start_minimized = !state.start_minimized;
+            state.start_minimized
+        }) {
+            Some(next) => next,
+            None => return,
+        };
+        self.report_save(settings::save_start_minimized(
+            &registry(),
+            settings::PATH,
+            next,
+        ));
+        set_text(self.controls.tray_toggle, if next { "On" } else { "Off" });
+        invalidate(self.controls.tray_toggle);
     }
 
     /// The text a control's tooltip shows; none for an empty text.
@@ -2359,6 +2546,8 @@ impl Shell {
             (ID_ADD, BN_CLICKED) => self.add_address(),
             (ID_RESTORE, BN_CLICKED) => self.restore_default_probes(),
             (ID_CHANGE, BN_CLICKED) => self.change_log_folder(),
+            (ID_STARTUP_TOGGLE, BN_CLICKED) => self.toggle_startup(),
+            (ID_TRAY_TOGGLE, BN_CLICKED) => self.toggle_start_minimized(),
             (id, BN_CLICKED)
                 if (ID_REMOVE_FIRST..ID_REMOVE_FIRST + MAX_ADDRESS_ROWS).contains(&id) =>
             {
@@ -2471,6 +2660,9 @@ impl Shell {
                 // Explorer restarted and forgot every icon.
                 self.tray.add();
             }
+            _ if msg != 0 && msg == self.show_existing => {
+                self.restore_from_tray();
+            }
             _ => return None,
         }
         Some(LRESULT(0))
@@ -2495,6 +2687,28 @@ impl Shell {
             problems.push(error.to_string());
             settings::DEFAULT_TOP
         });
+        let range_index = match settings::load_time_range(&root, settings::PATH) {
+            Ok(None) => 0,
+            Ok(Some(seconds)) => match TIME_RANGES.iter().position(|r| r.seconds == seconds) {
+                Some(index) => index,
+                None => {
+                    problems.push(format!(
+                        "the saved time range ({} s) is not recognized; using the default",
+                        seconds
+                    ));
+                    0
+                }
+            },
+            Err(error) => {
+                problems.push(error.to_string());
+                0
+            }
+        };
+        let start_minimized =
+            settings::load_start_minimized(&root, settings::PATH).unwrap_or_else(|error| {
+                problems.push(error.to_string());
+                false
+            });
         let probes = match settings::load_providers(&root, settings::PATH) {
             Ok(None) => None,
             Ok(Some(saved)) => {
@@ -2518,6 +2732,8 @@ impl Shell {
         });
         self.with_state(|state| {
             state.top = top;
+            state.range_index = range_index;
+            state.start_minimized = start_minimized;
             state.log_folder = log_folder.map(PathBuf::from);
             if let Some(probes) = probes {
                 // Cannot be refused: nothing has been sampled yet.
@@ -2531,16 +2747,23 @@ impl Shell {
     }
 
     /// Fills the window in the order the messages have always shown: the
-    /// startup line, any registry problem, then "Running".
-    fn start(&self) {
+    /// startup line, any registry problem, then "Running". Returns whether
+    /// the window should start hidden in the system tray.
+    fn start(&self) -> bool {
         let startup = utils::startup_message();
         self.with_state(|state| state.log_text = startup.clone());
         set_text(self.controls.log, &startup);
         self.load_settings();
 
-        self.create_renderer();
-        self.refresh(Local::now());
+        let start_minimized = self
+            .with_state(|state| state.start_minimized)
+            .unwrap_or(false);
+        if !start_minimized {
+            self.create_renderer();
+            self.refresh(Local::now());
+        }
         self.app_log_write("Running", false);
+        start_minimized
     }
 }
 
@@ -2712,6 +2935,7 @@ pub fn run(engine: Engine) -> Result<()> {
             controls,
             tray: Tray::new(main, small_icon, large_icon),
             taskbar_created: tray::taskbar_created_message(),
+            show_existing: show_existing_message(),
             last_focus: Cell::new(controls.ranges[0]),
             panic_reported: Cell::new(false),
             dark: Cell::new(false),
@@ -2730,6 +2954,8 @@ pub fn run(engine: Engine) -> Result<()> {
                 engine,
                 top: settings::DEFAULT_TOP,
                 log_folder: None,
+                start_minimized: false,
+                startup_state: StartupState::Disabled,
                 range_index: 0,
                 bucket_seconds: 1,
                 chart_width: 0,
@@ -2777,17 +3003,21 @@ pub fn run(engine: Engine) -> Result<()> {
         shell.apply_theme();
         size_initial_window(main, dpi);
         shell.layout();
-        shell.start();
+        let start_minimized = shell.start();
 
         shell.tray.add();
         if SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) == 0 {
             return Err(anyhow!("Failed to start the polling timer"));
         }
-        // As whoever started the program asked (normally: shown and active).
-        // A launcher that asks for "shown, not activated" gets that, so the
-        // window never takes the keyboard from what the user is doing. The
-        // focus goes to a control when the window is activated (WM_SETFOCUS).
-        let _ = ShowWindow(main, SW_SHOWDEFAULT);
+        if start_minimized {
+            shell.hide_to_tray();
+        } else {
+            // As whoever started the program asked (normally: shown and active).
+            // A launcher that asks for "shown, not activated" gets that, so the
+            // window never takes the keyboard from what the user is doing. The
+            // focus goes to a control when the window is activated (WM_SETFOCUS).
+            let _ = ShowWindow(main, SW_SHOWDEFAULT);
+        }
 
         shell.with_state(|state| state.engine.spawn_pingers());
 

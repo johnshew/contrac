@@ -14,8 +14,10 @@ pub const PATH: &str = "SOFTWARE\\Vivitap\\Contrac";
 pub const DEFAULT_TOP: u16 = 0;
 
 const TOP: &str = "GraphMax";
+const TIME_RANGE: &str = "TimeRange";
 const PROVIDERS: &str = "Providers";
 const LOG_FOLDER: &str = "LogFolder";
+const START_MINIMIZED: &str = "StartMinimized";
 
 /// Reads one value. `None` when the key or the value is absent.
 fn read<T: FromRegValue>(root: &RegKey, path: &str, name: &str) -> io::Result<Option<T>> {
@@ -69,6 +71,32 @@ pub fn load_top(root: &RegKey, path: &str) -> io::Result<u16> {
 
 pub fn save_top(root: &RegKey, path: &str, top: u16) -> io::Result<()> {
     write(root, path, TOP, &u32::from(top))
+}
+
+/// The saved chart time window in seconds (`REG_DWORD`). `None` when none is
+/// saved, which means the shortest window (`1m`).
+pub fn load_time_range(root: &RegKey, path: &str) -> io::Result<Option<u32>> {
+    read(root, path, TIME_RANGE)
+}
+
+pub fn save_time_range(root: &RegKey, path: &str, seconds: u32) -> io::Result<()> {
+    write(root, path, TIME_RANGE, &seconds)
+}
+
+/// Whether the app should launch closed/hidden in the system tray (`REG_DWORD`).
+/// Absent or 0 means show the window normally.
+pub fn load_start_minimized(root: &RegKey, path: &str) -> io::Result<bool> {
+    Ok(matches!(read::<u32>(root, path, START_MINIMIZED)?, Some(value) if value != 0))
+}
+
+/// Saves whether to start hidden in the system tray, clearing the value when
+/// false so the default leaves nothing behind.
+pub fn save_start_minimized(root: &RegKey, path: &str, minimized: bool) -> io::Result<()> {
+    if minimized {
+        write(root, path, START_MINIMIZED, &1u32)
+    } else {
+        clear(root, path, START_MINIMIZED)
+    }
 }
 
 /// The saved probe addresses as text (`REG_MULTI_SZ`), unchecked. `None`
@@ -181,14 +209,36 @@ mod tests {
     fn missing_and_empty_keys_use_defaults() {
         let test = TestKey::new();
         assert_eq!(load_top(&test.root, &test.path).unwrap(), DEFAULT_TOP);
+        assert_eq!(load_time_range(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
+        assert!(!load_start_minimized(&test.root, &test.path).unwrap());
         // Reading creates nothing.
         assert!(test.root.open_subkey(&test.path).is_err());
         let _key = test.key();
         assert_eq!(load_top(&test.root, &test.path).unwrap(), DEFAULT_TOP);
+        assert_eq!(load_time_range(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
+        assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+    }
+
+    #[test]
+    fn time_range_and_start_minimized_round_trip_and_validate() {
+        let test = TestKey::new();
+        save_time_range(&test.root, &test.path, 3600).unwrap();
+        assert_eq!(load_time_range(&test.root, &test.path).unwrap(), Some(3600));
+        save_start_minimized(&test.root, &test.path, true).unwrap();
+        assert!(load_start_minimized(&test.root, &test.path).unwrap());
+        save_start_minimized(&test.root, &test.path, false).unwrap();
+        assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+        assert!(test.key().get_raw_value(START_MINIMIZED).is_err());
+
+        let key = test.key();
+        key.set_value(TIME_RANGE, &"not a number").unwrap();
+        assert!(load_time_range(&test.root, &test.path).is_err());
+        key.set_value(START_MINIMIZED, &"not a number").unwrap();
+        assert!(load_start_minimized(&test.root, &test.path).is_err());
     }
 
     #[test]

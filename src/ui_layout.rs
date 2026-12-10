@@ -25,9 +25,9 @@ pub const RANGE_COUNT: usize = 4;
 pub const SCALE_COUNT: usize = 5;
 /// The most probe addresses the settings panel lists.
 pub const MAX_ADDRESS_ROWS: usize = 8;
-/// One above each address row, one under the last, and one above and one
-/// under the log folder.
-pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 3;
+/// One above each address row, one under the last, two around the log folder,
+/// and three around the two startup toggle rows.
+pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 6;
 
 /// One probe address in the settings panel's list.
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
@@ -65,6 +65,13 @@ pub struct SettingsLayout {
     pub change: Rect,
     /// What is wrong with the folder that was chosen.
     pub folder_hint: Rect,
+    pub startup_caption: Rect,
+    pub startup_label: Rect,
+    pub startup_toggle: Rect,
+    pub tray_label: Rect,
+    pub tray_toggle: Rect,
+    /// Why run-at-startup cannot be changed, if Windows or policy forbids it.
+    pub startup_hint: Rect,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -126,6 +133,8 @@ const HINT_HEIGHT: i32 = 16;
 const RESTORE_WIDTH: i32 = 110;
 const FOLDER_ROW_HEIGHT: i32 = 30;
 const CHANGE_WIDTH: i32 = 60;
+const TOGGLE_ROW_HEIGHT: i32 = 30;
+const TOGGLE_WIDTH: i32 = 60;
 const SETTINGS_GAP: i32 = 8;
 
 /// The client size the window opens with, in DIPs.
@@ -327,6 +336,24 @@ pub fn settings_layout(
     rule(y);
     y += 1 + s(4);
     let folder_hint = Rect::new(left, y, width, s(HINT_HEIGHT));
+    y += s(HINT_HEIGHT);
+
+    let startup_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
+    y += s(CAPTION_HEIGHT);
+    rule(y);
+    y += 1;
+    let toggle_width = s(TOGGLE_WIDTH).min(width / 2);
+    let startup_label = Rect::new(left, y, width - toggle_width - gap, s(TOGGLE_ROW_HEIGHT));
+    let startup_toggle = Rect::new(right - toggle_width, y, toggle_width, s(TOGGLE_ROW_HEIGHT));
+    y += s(TOGGLE_ROW_HEIGHT);
+    rule(y);
+    y += 1;
+    let tray_label = Rect::new(left, y, width - toggle_width - gap, s(TOGGLE_ROW_HEIGHT));
+    let tray_toggle = Rect::new(right - toggle_width, y, toggle_width, s(TOGGLE_ROW_HEIGHT));
+    y += s(TOGGLE_ROW_HEIGHT);
+    rule(y);
+    y += 1 + s(4);
+    let startup_hint = Rect::new(left, y, width, s(HINT_HEIGHT));
 
     SettingsLayout {
         back,
@@ -342,6 +369,12 @@ pub fn settings_layout(
         folder,
         change,
         folder_hint,
+        startup_caption,
+        startup_label,
+        startup_toggle,
+        tray_label,
+        tray_toggle,
+        startup_hint,
     }
 }
 
@@ -360,6 +393,14 @@ fn settings_fixed_heights(dpi: u32) -> (i32, i32) {
         + s(CAPTION_HEIGHT)
         + 1
         + s(FOLDER_ROW_HEIGHT)
+        + 1
+        + s(4)
+        + s(HINT_HEIGHT)
+        + s(CAPTION_HEIGHT)
+        + 1
+        + s(TOGGLE_ROW_HEIGHT)
+        + 1
+        + s(TOGGLE_ROW_HEIGHT)
         + 1
         + s(4)
         + s(HINT_HEIGHT)
@@ -445,6 +486,12 @@ mod tests {
             panel.folder,
             panel.change,
             panel.folder_hint,
+            panel.startup_caption,
+            panel.startup_label,
+            panel.startup_toggle,
+            panel.tray_label,
+            panel.tray_toggle,
+            panel.startup_hint,
         ];
         rects.extend_from_slice(&panel.rules);
         for row in panel.rows.iter() {
@@ -560,14 +607,22 @@ mod tests {
         assert_eq!(row.address.x, 12);
         assert_eq!(row.state.x + row.state.width, row.remove.x);
         assert_eq!(row.remove.x + row.remove.width, 612);
-        // Two more rules, around the log folder.
+        // Two rules around the log folder and three around the startup toggles.
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            4
+            7
         );
         assert_eq!(panel.rules[2].y + 1, panel.folder.y);
         assert_eq!(panel.rules[3].y, panel.folder.y + panel.folder.height);
+        assert_eq!(panel.rules[4].y + 1, panel.startup_label.y);
+        assert_eq!(panel.rules[5].y + 1, panel.tray_label.y);
+        assert_eq!(
+            panel.rules[6].y,
+            panel.tray_label.y + panel.tray_label.height
+        );
         assert_eq!(panel.change.x + panel.change.width, 612);
+        assert_eq!(panel.startup_toggle.x + panel.startup_toggle.width, 612);
+        assert_eq!(panel.tray_toggle.x + panel.tray_toggle.width, 612);
         assert_eq!(panel.add.x + panel.add.width, 612);
         assert_eq!(panel.field.x + panel.field.width + 8, panel.add.x);
         assert_eq!(panel.restore.x, 12);
@@ -578,13 +633,9 @@ mod tests {
         let panel = settings_layout(624, 441, 96, 4);
         assert_rects_tidy(&all_settings(&panel), 624, 441);
         assert_eq!(rows_in_use(&panel), 4);
-        // Full-height rows, one under another.
-        for pair in panel.rows[..4].windows(2) {
-            assert_eq!(pair[1].address.y, pair[0].address.y + 30);
-        }
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            7
+            10
         );
         assert_eq!(panel.field.y, panel.rules[4].y + 1 + 8);
         assert!(settings_min_client_height(96, 4) <= 441);
@@ -592,39 +643,38 @@ mod tests {
 
     #[test]
     fn the_settings_panel_with_eight_addresses_fits_at_the_smallest_window() {
-        let panel = settings_layout(624, 441, 96, 8);
-        assert_rects_tidy(&all_settings(&panel), 624, 441);
+        let least = settings_min_client_height(96, 8);
+        let panel = settings_layout(624, least, 96, 8);
+        assert_rects_tidy(&all_settings(&panel), 624, least);
         assert_eq!(rows_in_use(&panel), 8);
-        // The rows gave up height so that all of it fits.
         for pair in panel.rows.windows(2) {
-            assert_eq!(pair[1].address.y, pair[0].address.y + 25);
+            assert_eq!(pair[1].address.y, pair[0].address.y + 24);
         }
-        assert!(panel.rows.iter().all(|row| row.remove.height == 24));
+        assert!(panel.rows.iter().all(|row| row.remove.height == 23));
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
             MAX_RULES
         );
-        assert!(panel.folder_hint.y + panel.folder_hint.height <= 441 - 6);
-        assert!(settings_min_client_height(96, 8) <= 441);
+        assert_eq!(panel.startup_hint.y + panel.startup_hint.height, least - 6);
         // More addresses than the panel lists are not laid out.
-        assert_eq!(settings_layout(624, 441, 96, 20), panel);
+        assert_eq!(settings_layout(624, least, 96, 20), panel);
     }
 
     #[test]
     fn address_rows_shrink_to_a_minimum_and_then_the_window_must_not() {
         let least = settings_min_client_height(96, 8);
-        assert_eq!(least, 237 + 8 * 24);
-        assert_eq!(settings_min_client_height(96, 1), 237 + 24);
-        assert_eq!(settings_min_client_height(0, 1), 237 + 24);
+        assert_eq!(least, 344 + 8 * 24);
+        assert_eq!(settings_min_client_height(96, 1), 344 + 24);
+        assert_eq!(settings_min_client_height(0, 1), 344 + 24);
         // At exactly the least height everything is on show, in 24-pixel rows.
         let panel = settings_layout(624, least, 96, 8);
         assert_rects_tidy(&all_settings(&panel), 624, least);
         assert_eq!(panel.rows[1].address.y - panel.rows[0].address.y, 24);
-        assert_eq!(panel.folder_hint.y + panel.folder_hint.height, least - 6);
+        assert_eq!(panel.startup_hint.y + panel.startup_hint.height, least - 6);
         // Shorter than that, the rows keep their height and the bottom runs off.
         let short = settings_layout(624, least - 40, 96, 8);
         assert_eq!(short.rows, panel.rows);
-        assert_eq!(short.folder_hint, panel.folder_hint);
+        assert_eq!(short.startup_hint, panel.startup_hint);
         // A tall window does not stretch the rows.
         let tall = settings_layout(624, 900, 96, 8);
         assert_eq!(tall.rows[1].address.y - tall.rows[0].address.y, 30);

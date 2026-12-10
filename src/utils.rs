@@ -20,6 +20,15 @@ pub fn log_entry(now: DateTime<Local>, message: &str) -> String {
     format!("\r\n{}: {}", now.format("%F %r"), message)
 }
 
+/// Whether the process is running inside an MSIX / Store package.
+pub fn is_packaged() -> bool {
+    let mut length = 0;
+    // SAFETY: `length` is a live u32; with no buffer and a length of 0 the
+    // call only reports whether the process has package identity.
+    let status = unsafe { GetCurrentPackageFullName(&mut length, None) };
+    status == ERROR_INSUFFICIENT_BUFFER && length > 0
+}
+
 /// The first line of the on-screen log: the Store release when the program
 /// runs from its package, the crate version otherwise.
 pub fn startup_message() -> String {
