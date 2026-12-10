@@ -13,45 +13,43 @@
 //! ever borrowed through `Shell::with_state`, whose closure must not call
 //! into USER32; a nested borrow is skipped instead of panicking.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Local};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM,
+    COLORREF, CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM,
     LRESULT, POINT, RECT, SIZE, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint, FillRect,
-    GetDC, GetStockObject, GetTextExtentPoint32W, GetTextFaceW, InvalidateRect, RedrawWindow,
-    ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor,
-    UpdateWindow, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DC_BRUSH, DC_PEN, DEFAULT_CHARSET,
-    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT,
-    DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HBRUSH, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, TRANSPARENT,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DC_BRUSH, DC_PEN,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW,
+    Ellipse, EndPaint, FW_NORMAL, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W,
+    GetTextFaceW, HBRUSH, HDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
+    SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::Controls::{
-    ShowScrollBar, DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS,
-    ODS_NOFOCUSRECT, ODS_SELECTED, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
+    DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT,
+    ODS_SELECTED, ShowScrollBar, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
     TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
     WM_MOUSELEAVE,
 };
@@ -59,25 +57,26 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_LEFT,
+    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_LEFT,
 };
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, ShellExecuteW, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
-    SIGDN_FILESYSPATH,
+    DefSubclassProc, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
-use winreg::enums::HKEY_CURRENT_USER;
+use windows::core::{BOOL, PCWSTR, w};
 use winreg::RegKey;
+use winreg::enums::HKEY_CURRENT_USER;
 
 use crate::chart_d2d::{ChartFrame, ChartRenderer};
 use crate::chart_model::{self, Bar, OutageSpan, SCALE_LABELS, SCALE_TOPS, TIME_RANGES};
-use crate::engine::{self, Engine, SampleEvents, MAX_PROBES};
+use crate::engine::{self, Engine, MAX_PROBES, SampleEvents};
 use crate::settings;
 use crate::startup::{self, StartupState};
 use crate::tray::{self, MenuCommand, Tray, TrayEvent};
 use crate::ui_layout::{
-    self, Rect, MAX_ADDRESS_ROWS, MAX_PANEL_ROWS, MAX_RULES, RANGE_COUNT, ROW_HEIGHT, SCALE_COUNT,
+    self, MAX_ADDRESS_ROWS, MAX_PANEL_ROWS, MAX_RULES, RANGE_COUNT, ROW_HEIGHT, Rect, SCALE_COUNT,
 };
 use crate::ui_locale::LocaleTimes;
 use crate::ui_theme::{self, Theme};
@@ -95,6 +94,7 @@ pub struct SingleInstanceGuard(HANDLE);
 impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
+            // SAFETY: `self.0` is a valid mutex handle owned exclusively by this guard.
             unsafe {
                 let _ = CloseHandle(self.0);
             }
@@ -103,6 +103,7 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn show_existing_message() -> u32 {
+    // SAFETY: `SHOW_EXISTING_MESSAGE` is a NUL-terminated static UTF-16 string.
     unsafe { RegisterWindowMessageW(SHOW_EXISTING_MESSAGE) }
 }
 
@@ -110,6 +111,9 @@ fn show_existing_message() -> u32 {
 /// already running, signals it to restore and focus its main window and
 /// returns `None` so this process can exit cleanly.
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    // SAFETY: `SINGLE_INSTANCE_MUTEX` and `MAIN_CLASS` are NUL-terminated static
+    // UTF-16 strings; `CreateMutexW` returns a handle we either close on duplicate
+    // or transfer to `SingleInstanceGuard`.
     unsafe {
         let handle = match CreateMutexW(None, false, SINGLE_INSTANCE_MUTEX) {
             Ok(handle) => handle,
@@ -310,27 +314,32 @@ struct Fonts {
 
 impl Fonts {
     fn create(window: HWND, dpi: u32) -> Fonts {
-        let font = |face: PCWSTR| unsafe {
-            CreateFontW(
-                -ui_layout::scale(TEXT_FONT_DIPS, dpi),
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                0,
-                face,
-            )
+        let font = |face: PCWSTR| {
+            // SAFETY: `face` is a NUL-terminated static UTF-16 font family name.
+            unsafe {
+                CreateFontW(
+                    -ui_layout::scale(TEXT_FONT_DIPS, dpi),
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    0,
+                    face,
+                )
+            }
         };
         // CreateFontW never fails for a missing face, it substitutes one, so
         // ask a DC which face each candidate really selects.
         let mut mono = HFONT::default();
+        // SAFETY: `window` is a valid HWND; the DC is released before returning,
+        // `previous` is restored before deleting unused fonts, and `face` is a static PCWSTR.
         unsafe {
             let dc = GetDC(Some(window));
             for (index, face) in MONO_FACES.iter().enumerate() {
@@ -356,6 +365,7 @@ impl Fonts {
     }
 
     fn delete(self) {
+        // SAFETY: `self.text` and `self.mono` are owned HFONT handles no longer selected into any DC.
         unsafe {
             let _ = DeleteObject(self.text.into());
             let _ = DeleteObject(self.mono.into());
@@ -475,12 +485,14 @@ fn address_name(address: &str, local: bool) -> String {
 
 fn set_text(hwnd: HWND, text: &str) {
     let text = wide(text);
+    // SAFETY: `text` is a NUL-terminated UTF-16 buffer alive for the call.
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
     }
 }
 
 fn get_text(hwnd: HWND) -> String {
+    // SAFETY: `text` is allocated with `GetWindowTextLengthW(hwnd) + 1` UTF-16 units.
     unsafe {
         let mut text = vec![0u16; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
         let length = GetWindowTextW(hwnd, &mut text).max(0) as usize;
@@ -489,18 +501,21 @@ fn get_text(hwnd: HWND) -> String {
 }
 
 fn invalidate(hwnd: HWND) {
+    // SAFETY: `InvalidateRect` accepts any HWND and null rect to invalidate the client area.
     unsafe {
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
 
 fn show(hwnd: HWND, visible: bool) {
+    // SAFETY: `ShowWindow` is a safe Win32 call for any window handle.
     unsafe {
         let _ = ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
     }
 }
 
 fn place(hwnd: HWND, rect: &Rect) {
+    // SAFETY: `SetWindowPos` takes only integer coordinates and flags.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -519,6 +534,7 @@ fn place(hwnd: HWND, rect: &Rect) {
 
 fn client_size(hwnd: HWND) -> (i32, i32) {
     let mut rect = RECT::default();
+    // SAFETY: `rect` is a live stack `RECT` out-parameter.
     unsafe {
         let _ = GetClientRect(hwnd, &mut rect);
     }
@@ -526,6 +542,7 @@ fn client_size(hwnd: HWND) -> (i32, i32) {
 }
 
 fn window_dpi(hwnd: HWND) -> u32 {
+    // SAFETY: `GetDpiForWindow` returns 0 if `hwnd` is invalid, which we fall back from.
     match unsafe { GetDpiForWindow(hwnd) } {
         0 => USER_DEFAULT_SCREEN_DPI,
         dpi => dpi,
@@ -554,35 +571,44 @@ fn to_rect(rect: &Rect) -> RECT {
 
 /// Fills with a colour through the DC's own brush, so there is no brush
 /// object to keep alive or delete.
-unsafe fn fill(dc: HDC, rect: &RECT, rgb: u32) {
-    SetDCBrushColor(dc, colorref(rgb));
-    FillRect(dc, rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+fn fill(dc: HDC, rect: &RECT, rgb: u32) {
+    // SAFETY: `dc` is a valid GDI device context from paint/draw callbacks and `rect` is live.
+    unsafe {
+        SetDCBrushColor(dc, colorref(rgb));
+        FillRect(dc, rect, HBRUSH(GetStockObject(DC_BRUSH).0));
+    }
 }
 
-unsafe fn draw_text(dc: HDC, text: &str, mut rect: RECT, rgb: u32, format: DRAW_TEXT_FORMAT) {
+fn draw_text(dc: HDC, text: &str, mut rect: RECT, rgb: u32, format: DRAW_TEXT_FORMAT) {
     // An empty vector's pointer is not one DrawTextW may read from, and with
     // an ellipsis asked for it reads before it looks at the length.
     if text.is_empty() {
         return;
     }
     let mut text: Vec<u16> = text.encode_utf16().collect();
-    SetTextColor(dc, colorref(rgb));
-    DrawTextW(
-        dc,
-        &mut text,
-        &mut rect,
-        format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
-    );
+    // SAFETY: `dc` is a valid GDI device context; `text` is non-empty and `rect` is live.
+    unsafe {
+        SetTextColor(dc, colorref(rgb));
+        DrawTextW(
+            dc,
+            &mut text,
+            &mut rect,
+            format | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
 }
 
-unsafe fn text_width(dc: HDC, text: &str) -> i32 {
+fn text_width(dc: HDC, text: &str) -> i32 {
     let text: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE::default();
-    let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+    // SAFETY: `dc` is a valid GDI device context; `text` and `size` are live for the call.
+    unsafe {
+        let _ = GetTextExtentPoint32W(dc, &text, &mut size);
+    }
     size.cx
 }
 
-unsafe fn create_child(
+fn create_child(
     parent: HWND,
     instance: HINSTANCE,
     class: PCWSTR,
@@ -591,26 +617,30 @@ unsafe fn create_child(
     id: usize,
 ) -> Result<HWND> {
     let text = wide(text);
-    let hwnd = CreateWindowExW(
-        WINDOW_EX_STYLE(0),
-        class,
-        PCWSTR(text.as_ptr()),
-        WINDOW_STYLE(WS_CHILD.0 | style),
-        0,
-        0,
-        0,
-        0,
-        Some(parent),
-        // For a child window this parameter is its control identifier.
-        Some(HMENU(id as *mut c_void)),
-        Some(instance),
-        None,
-    )
+    // SAFETY: `class` is a static NUL-terminated class name, `text` is NUL-terminated and live,
+    // and `parent`/`instance` are valid handles from window creation.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class,
+            PCWSTR(text.as_ptr()),
+            WINDOW_STYLE(WS_CHILD.0 | style),
+            0,
+            0,
+            0,
+            0,
+            Some(parent),
+            // For a child window this parameter is its control identifier.
+            Some(HMENU(id as *mut c_void)),
+            Some(instance),
+            None,
+        )
+    }
     .context("Failed to create a control")?;
     Ok(hwnd)
 }
 
-unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
+fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     let visible = WS_VISIBLE.0;
     let stop = WS_TABSTOP.0 | WS_GROUP.0;
     let button = |text: &str, style: u32, id: usize| {
@@ -695,12 +725,15 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         ID_FIELD,
     )?;
     // Shown while the field is empty, focused or not.
-    SendMessageW(
-        field,
-        EM_SETCUEBANNER,
-        Some(WPARAM(1)),
-        Some(LPARAM(ADD_CUE.as_ptr() as isize)),
-    );
+    // SAFETY: `field` is a valid EDIT control and `ADD_CUE` is a static NUL-terminated UTF-16 string.
+    unsafe {
+        SendMessageW(
+            field,
+            EM_SETCUEBANNER,
+            Some(WPARAM(1)),
+            Some(LPARAM(ADD_CUE.as_ptr() as isize)),
+        );
+    }
     let add = button("Add", stop, ID_ADD)?;
     let mut removes = [HWND::default(); MAX_ADDRESS_ROWS];
     for (index, control) in removes.iter_mut().enumerate() {
@@ -732,20 +765,23 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     let loss = label("", visible)?;
 
     // Never fatal: without it there are only no tooltips.
-    let tips = CreateWindowExW(
-        WS_EX_TOPMOST,
-        TOOLTIPS_CLASSW,
-        PCWSTR::null(),
-        WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        CW_USEDEFAULT,
-        Some(main),
-        None,
-        Some(instance),
-        None,
-    )
+    // SAFETY: `TOOLTIPS_CLASSW` is a static class name and `main`/`instance` are valid handles.
+    let tips = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST,
+            TOOLTIPS_CLASSW,
+            PCWSTR::null(),
+            WINDOW_STYLE(WS_POPUP.0 | TTS_ALWAYSTIP | TTS_NOPREFIX),
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            Some(main),
+            None,
+            Some(instance),
+            None,
+        )
+    }
     .unwrap_or_default();
     if !tips.is_invalid() {
         for control in std::iter::once(&folder)
@@ -756,12 +792,15 @@ unsafe fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
             // An empty text: nothing is shown until there is something to say.
             let mut empty = [0u16; 1];
             tool.lpszText = windows::core::PWSTR(empty.as_mut_ptr());
-            SendMessageW(
-                tips,
-                TTM_ADDTOOLW,
-                None,
-                Some(LPARAM(&tool as *const _ as isize)),
-            );
+            // SAFETY: `tool` and `empty` are live on the stack for the synchronous `SendMessageW`.
+            unsafe {
+                SendMessageW(
+                    tips,
+                    TTM_ADDTOOLW,
+                    None,
+                    Some(LPARAM(&tool as *const _ as isize)),
+                );
+            }
         }
     }
 
@@ -814,9 +853,7 @@ fn tool_info(main: HWND, control: HWND, text: *mut u16) -> TTTOOLINFOW {
     }
 }
 
-/// The window procedure of the system's button class, which `button_proc`
-/// stands in front of.
-static BUTTON_PROC: AtomicIsize = AtomicIsize::new(0);
+const BUTTON_SUBCLASS_ID: usize = 1;
 
 /// Tells the shell when the pointer comes over a button and when it leaves,
 /// which the button itself only shows when Windows draws it.
@@ -825,6 +862,8 @@ unsafe extern "system" fn button_proc(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
+    _id: usize,
+    _data: usize,
 ) -> LRESULT {
     if msg == WM_MOUSEMOVE || msg == WM_MOUSELEAVE {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -833,8 +872,8 @@ unsafe extern "system" fn button_proc(
             }
         }));
     }
-    let original: WNDPROC = std::mem::transmute(BUTTON_PROC.load(Ordering::Relaxed));
-    CallWindowProcW(original, hwnd, msg, wparam, lparam)
+    // SAFETY: called inside a window subclass installed by `SetWindowSubclass`.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 /// Whether a file can be made in `folder`: makes one under a name nothing
@@ -863,28 +902,34 @@ enum MenuEntry {
     Separator,
 }
 
-unsafe fn build_menu(entries: &[MenuEntry]) -> Option<HMENU> {
-    let menu = CreatePopupMenu().ok()?;
-    for entry in entries {
-        let _ = match entry {
-            MenuEntry::Item { id, text, checked } => {
-                let text = wide(text);
-                let flags = if *checked {
-                    MF_STRING | MF_CHECKED
-                } else {
-                    MF_STRING
-                };
-                AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()))
-            }
-            MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
-        };
+fn build_menu(entries: &[MenuEntry]) -> Option<HMENU> {
+    // SAFETY: `CreatePopupMenu` returns an owned HMENU; each `text` buffer is
+    // NUL-terminated and live for its `AppendMenuW` call.
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        for entry in entries {
+            let _ = match entry {
+                MenuEntry::Item { id, text, checked } => {
+                    let text = wide(text);
+                    let flags = if *checked {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    };
+                    AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()))
+                }
+                MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+            };
+        }
+        Some(menu)
     }
-    Some(menu)
 }
 
 /// Asks for a folder with the system's picker. `None` if the user cancels
 /// or the picker cannot be shown. Modal: the window procedures keep running.
 fn pick_folder(owner: HWND) -> Option<PathBuf> {
+    // SAFETY: COM is initialized as STA in `run`; `name` is allocated by the shell
+    // and freed with `CoTaskMemFree` before returning.
     unsafe {
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -929,6 +974,7 @@ impl Shell {
     /// already working in: `SetFocus` would otherwise activate the window.
     fn focus(&self, hwnd: HWND) {
         self.last_focus.set(hwnd);
+        // SAFETY: `GetActiveWindow` and `SetFocus` operate on UI-thread window handles.
         unsafe {
             if GetActiveWindow() == self.controls.main {
                 let _ = SetFocus(Some(hwnd));
@@ -948,6 +994,7 @@ impl Shell {
             wide(&state.log_text)
         });
         if let Some(text) = text {
+            // SAFETY: `text` is a NUL-terminated UTF-16 buffer alive for `SetWindowTextW`.
             unsafe {
                 let _ = SetWindowTextW(self.controls.log, PCWSTR(text.as_ptr()));
             }
@@ -961,6 +1008,7 @@ impl Shell {
     fn scroll_log_to_end(&self) {
         let log = self.controls.log;
         let dpi = self.dpi();
+        // SAFETY: `log` is a valid multiline EDIT control owned by `self`.
         unsafe {
             // The scroll bar cannot follow the theme, so it is only there
             // when there is more text than room.
@@ -1117,6 +1165,7 @@ impl Shell {
     }
 
     fn redraw_all(&self) {
+        // SAFETY: `self.controls.main` is a valid window handle owned by `self`.
         unsafe {
             let _ = RedrawWindow(
                 Some(self.controls.main),
@@ -1144,6 +1193,7 @@ impl Shell {
             (self.controls.field, fonts.mono),
         ];
         for (edit, font) in edits.iter() {
+            // SAFETY: `font` is an owned HFONT kept alive in `self.fonts` until replaced.
             unsafe {
                 SendMessageW(
                     *edit,
@@ -1167,6 +1217,7 @@ impl Shell {
             .set(settings::taskbar_uses_light_theme(&registry()));
         self.update_tray_icon();
         let value = BOOL::from(dark);
+        // SAFETY: `value` is a live stack `BOOL` matching `DWMWA_USE_IMMERSIVE_DARK_MODE`.
         unsafe {
             // Needs Windows 10 2004; older builds reject it and keep a light
             // title bar.
@@ -1193,7 +1244,7 @@ impl Shell {
         if shown == id {
             return;
         }
-        let icon = unsafe { load_tray_icon(id) };
+        let icon = load_tray_icon(id);
         if icon.is_invalid() {
             // Whatever is on show stays.
             return;
@@ -1201,6 +1252,7 @@ impl Shell {
         self.tray_icon.set((id, icon));
         self.tray.set_icon(icon);
         if !previous.is_invalid() {
+            // SAFETY: `previous` is an owned icon replaced above and no longer shown.
             unsafe {
                 let _ = DestroyIcon(previous);
             }
@@ -1223,6 +1275,7 @@ impl Shell {
         self.apply_fonts(Fonts::create(self.controls.main, dpi));
         old_fonts.delete();
         if let Some(rect) = suggested {
+            // SAFETY: `self.controls.main` is a valid window handle; `rect` holds integer coordinates.
             unsafe {
                 let _ = SetWindowPos(
                     self.controls.main,
@@ -1265,6 +1318,8 @@ impl Shell {
         };
         // A button's words, dimmer when it cannot be used.
         let enabled = |colour: u32| if disabled { theme.disabled } else { colour };
+        // SAFETY: `dc` is a valid HDC from `WM_DRAWITEM`; the previously selected font
+        // is restored before returning.
         unsafe {
             fill(dc, &rect, surface);
             SetBkMode(dc, TRANSPARENT);
@@ -1478,13 +1533,16 @@ impl Shell {
 
     /// The standard dotted focus rectangle, which Windows asks for only once
     /// the keyboard is in use.
-    unsafe fn draw_focus(&self, item: &DRAWITEMSTRUCT) {
+    fn draw_focus(&self, item: &DRAWITEMSTRUCT) {
         if item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0 {
             // It is drawn by XOR; these two colours make that come out as
             // dots that contrast with any background.
-            SetTextColor(item.hDC, COLORREF(0));
-            SetBkColor(item.hDC, COLORREF(0x00FF_FFFF));
-            let _ = DrawFocusRect(item.hDC, &item.rcItem);
+            // SAFETY: `item.hDC` is a valid HDC from `WM_DRAWITEM` and `item.rcItem` is live.
+            unsafe {
+                SetTextColor(item.hDC, COLORREF(0));
+                SetBkColor(item.hDC, COLORREF(0x00FF_FFFF));
+                let _ = DrawFocusRect(item.hDC, &item.rcItem);
+            }
         }
     }
 
@@ -1500,6 +1558,7 @@ impl Shell {
         } else {
             (theme.text, theme.field)
         };
+        // SAFETY: `dc` is a valid HDC from `WM_CTLCOLOR*`; `DC_BRUSH` is a stock GDI object.
         unsafe {
             SetTextColor(dc, colorref(text));
             SetBkColor(dc, colorref(background));
@@ -1511,56 +1570,58 @@ impl Shell {
     fn erase_background(&self, dc: HDC) {
         let theme = self.theme();
         let (width, height) = client_size(self.controls.main);
-        unsafe {
-            fill(
-                dc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: width,
-                    bottom: height,
-                },
-                theme.window,
-            );
-            if !self.settings_shown.get() {
-                fill(dc, &to_rect(&self.hairline.get()), theme.hairline);
-                return;
-            }
-            for rule in self.rules.get().iter().filter(|rule| rule.height > 0) {
-                fill(dc, &to_rect(rule), theme.hairline);
-            }
-            // The field for a new address: a one-pixel outline around its
-            // colour. The outline says what state the field is in: red when
-            // what it holds could not be added, bright while it has the
-            // keyboard, faint otherwise.
-            let frame = self.field_frame.get();
-            if frame.height > 2 {
-                let field = self.controls.field;
-                let border = if self.field_invalid.get() {
-                    theme.alarm
-                } else if GetFocus() == field {
-                    theme.text
-                } else if !IsWindowEnabled(field).as_bool() {
-                    theme.hairline
-                } else {
-                    theme.field_border
-                };
-                let outer = to_rect(&frame);
-                fill(dc, &outer, border);
-                let inner = RECT {
-                    left: outer.left + 1,
-                    top: outer.top + 1,
-                    right: outer.right - 1,
-                    bottom: outer.bottom - 1,
-                };
-                fill(dc, &inner, theme.field);
-            }
+        fill(
+            dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            },
+            theme.window,
+        );
+        if !self.settings_shown.get() {
+            fill(dc, &to_rect(&self.hairline.get()), theme.hairline);
+            return;
+        }
+        for rule in self.rules.get().iter().filter(|rule| rule.height > 0) {
+            fill(dc, &to_rect(rule), theme.hairline);
+        }
+        // The field for a new address: a one-pixel outline around its
+        // colour. The outline says what state the field is in: red when
+        // what it holds could not be added, bright while it has the
+        // keyboard, faint otherwise.
+        let frame = self.field_frame.get();
+        if frame.height > 2 {
+            let field = self.controls.field;
+            // SAFETY: `GetFocus` and `IsWindowEnabled` query UI-thread window state.
+            let (focused, enabled) =
+                unsafe { (GetFocus() == field, IsWindowEnabled(field).as_bool()) };
+            let border = if self.field_invalid.get() {
+                theme.alarm
+            } else if focused {
+                theme.text
+            } else if !enabled {
+                theme.hairline
+            } else {
+                theme.field_border
+            };
+            let outer = to_rect(&frame);
+            fill(dc, &outer, border);
+            let inner = RECT {
+                left: outer.left + 1,
+                top: outer.top + 1,
+                right: outer.right - 1,
+                bottom: outer.bottom - 1,
+            };
+            fill(dc, &inner, theme.field);
         }
     }
 
     /// Has the outline of the field for a new address drawn again.
     fn redraw_field_frame(&self) {
         let frame = to_rect(&self.field_frame.get());
+        // SAFETY: `frame` is a live stack `RECT`.
         unsafe {
             let _ = InvalidateRect(Some(self.controls.main), Some(&frame), true);
         }
@@ -1584,6 +1645,7 @@ impl Shell {
                 hwndTrack: button,
                 dwHoverTime: 0,
             };
+            // SAFETY: `track` is a fully initialized `TRACKMOUSEEVENT` with `cbSize` set.
             unsafe {
                 let _ = TrackMouseEvent(&mut track);
             }
@@ -1653,6 +1715,7 @@ impl Shell {
 
     fn paint_chart(&self, hwnd: HWND) {
         let mut paint = PAINTSTRUCT::default();
+        // SAFETY: `BeginPaint` is called inside `WM_PAINT` and paired with `EndPaint` below.
         let dc = unsafe { BeginPaint(hwnd, &mut paint) };
         let result = self.with_chart_frame(|renderer, frame| renderer.render(dc, frame));
         let drawn = matches!(result, Some(Ok(())));
@@ -1662,10 +1725,11 @@ impl Shell {
             .with_state(|state| std::mem::replace(&mut state.render_failed, failed))
             .unwrap_or(true);
         if !drawn {
-            unsafe { fill(dc, &paint.rcPaint, self.theme().window) };
+            fill(dc, &paint.rcPaint, self.theme().window);
         }
         // EndPaint validates the window;
         // without it WM_PAINT would be sent again immediately, forever.
+        // SAFETY: paired with `BeginPaint` above on the same `hwnd` and `paint`.
         unsafe {
             let _ = EndPaint(hwnd, &paint);
         }
@@ -1697,6 +1761,7 @@ impl Shell {
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
             };
+            // SAFETY: `track` is a fully initialized `TRACKMOUSEEVENT` with `cbSize` set.
             if unsafe { TrackMouseEvent(&mut track) }.is_err() {
                 self.with_state(|state| state.tracking_mouse = false);
             }
@@ -1750,8 +1815,9 @@ impl Shell {
         at: POINT,
         align: TRACK_POPUP_MENU_FLAGS,
     ) -> Option<usize> {
-        unsafe {
-            let menu = build_menu(entries)?;
+        let menu = build_menu(entries)?;
+        // SAFETY: `menu` is a valid popup menu created above and destroyed immediately after.
+        let chosen = unsafe {
             let chosen = TrackPopupMenu(
                 menu,
                 TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | align,
@@ -1762,8 +1828,9 @@ impl Shell {
                 None,
             );
             let _ = DestroyMenu(menu);
-            Some(chosen.0 as usize).filter(|id| *id != 0)
-        }
+            chosen
+        };
+        Some(chosen.0 as usize).filter(|id| *id != 0)
     }
 
     fn show_more_menu(&self) {
@@ -1789,6 +1856,7 @@ impl Shell {
         ];
         // Under the button, lined up with its right edge.
         let mut rect = RECT::default();
+        // SAFETY: `rect` is a live stack `RECT` out-parameter.
         unsafe {
             let _ = GetWindowRect(self.controls.more, &mut rect);
         }
@@ -2039,6 +2107,7 @@ impl Shell {
             .encode_wide()
             .chain(std::iter::once(0))
             .collect();
+        // SAFETY: `path` is NUL-terminated UTF-16 and `w!("open")` is a static literal.
         let result = unsafe {
             ShellExecuteW(
                 Some(self.controls.main),
@@ -2090,6 +2159,7 @@ impl Shell {
     /// address, or the way back when the list is full.
     fn settings_home(&self) -> HWND {
         let field = self.controls.field;
+        // SAFETY: `field` is a valid child HWND owned by `self`.
         if unsafe { IsWindowEnabled(field) }.as_bool() {
             field
         } else {
@@ -2160,6 +2230,7 @@ impl Shell {
     fn update_address_controls(&self) {
         let (count, _) = self.address_list();
         let controls = &self.controls;
+        // SAFETY: all control HWNDs are valid children owned by `self`.
         unsafe {
             for remove in controls.removes.iter() {
                 let _ = EnableWindow(*remove, count > 1);
@@ -2207,6 +2278,7 @@ impl Shell {
             })
             .unwrap_or(false);
         set_text(self.controls.startup_toggle, state.label());
+        // SAFETY: `startup_toggle` is a valid child HWND owned by `self`.
         unsafe {
             let _ = EnableWindow(self.controls.startup_toggle, state.can_toggle());
         }
@@ -2231,6 +2303,7 @@ impl Shell {
             Ok(next) => {
                 self.with_state(|state| state.startup_state = next);
                 set_text(self.controls.startup_toggle, next.label());
+                // SAFETY: `startup_toggle` is a valid child HWND owned by `self`.
                 unsafe {
                     let _ = EnableWindow(self.controls.startup_toggle, next.can_toggle());
                 }
@@ -2268,6 +2341,7 @@ impl Shell {
         }
         let mut text = wide(text);
         let tool = tool_info(self.controls.main, control, text.as_mut_ptr());
+        // SAFETY: `tool` and `text` are live on the stack for the synchronous `SendMessageW`.
         unsafe {
             SendMessageW(
                 tips,
@@ -2326,16 +2400,22 @@ impl Shell {
         self.layout();
         self.fit_settings();
         let main = self.controls.main;
-        let usable = |hwnd: HWND| unsafe {
-            hwnd != main
-                && !hwnd.is_invalid()
-                && IsWindowVisible(hwnd).as_bool()
-                && IsWindowEnabled(hwnd).as_bool()
+        let usable = |hwnd: HWND| {
+            // SAFETY: querying visibility and enabled state of a UI-thread window handle.
+            unsafe {
+                hwnd != main
+                    && !hwnd.is_invalid()
+                    && IsWindowVisible(hwnd).as_bool()
+                    && IsWindowEnabled(hwnd).as_bool()
+            }
         };
-        let current = if unsafe { GetActiveWindow() } == main {
-            unsafe { GetFocus() }
-        } else {
-            self.last_focus.get()
+        // SAFETY: `GetActiveWindow` and `GetFocus` query UI-thread window handles.
+        let current = unsafe {
+            if GetActiveWindow() == main {
+                GetFocus()
+            } else {
+                self.last_focus.get()
+            }
         };
         if !usable(current) {
             self.focus(self.settings_home());
@@ -2415,6 +2495,7 @@ impl Shell {
             right: 0,
             bottom: ui_layout::settings_min_client_height(dpi, rows),
         };
+        // SAFETY: `rect` is a live stack `RECT` in/out parameter.
         unsafe { AdjustWindowRectExForDpi(&mut rect, MAIN_STYLE, false, WINDOW_EX_STYLE(0), dpi) }
             .ok()
             .map(|()| rect.bottom - rect.top)
@@ -2428,6 +2509,7 @@ impl Shell {
             Some(needed) => needed,
             None => return,
         };
+        // SAFETY: `main` is a valid top-level HWND owned by `self`; `window` is a live stack `RECT`.
         unsafe {
             if IsZoomed(main).as_bool() || IsIconic(main).as_bool() {
                 return;
@@ -2455,6 +2537,7 @@ impl Shell {
     /// needs: the chart's Direct2D resources, and then every page of memory
     /// Windows can take back until it is touched again.
     fn hide_to_tray(&self) {
+        // SAFETY: `self.controls.main` is a valid top-level HWND owned by `self`.
         unsafe {
             let _ = ShowWindow(self.controls.main, SW_HIDE);
         }
@@ -2463,6 +2546,8 @@ impl Shell {
         }
         let renderer = self.with_state(|state| state.renderer.take());
         drop(renderer);
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle;
+        // passing `usize::MAX` for both bounds is the documented trim-working-set request.
         unsafe {
             // Both sizes at the maximum mean "trim the working set now".
             let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
@@ -2475,6 +2560,7 @@ impl Shell {
             self.create_renderer();
             self.refresh(Local::now());
         }
+        // SAFETY: `main` and `chart` are valid HWNDs owned by `self`.
         unsafe {
             let _ = ShowWindow(self.controls.main, SW_SHOW);
             let _ = ShowWindow(self.controls.main, SW_RESTORE);
@@ -2507,6 +2593,7 @@ impl Shell {
                 // for every input; fall back to the pointer.
                 let mut point = POINT { x, y };
                 if (x, y) == (0, 0) {
+                    // SAFETY: `point` is a live stack `POINT` out-parameter.
                     unsafe {
                         let _ = GetCursorPos(&mut point);
                     }
@@ -2529,10 +2616,12 @@ impl Shell {
             // button, except the back arrow: Enter never closes the settings
             // panel (a click, Esc and Alt+Left do).
             (ID_ENTER, _) => {
+                // SAFETY: `GetFocus` queries the UI thread's focused window handle.
                 let focus = unsafe { GetFocus() };
                 if focus == self.controls.field {
                     self.add_address();
                 } else if focus != self.controls.back && self.controls.is_button(focus) {
+                    // SAFETY: `focus` is verified to be one of our child button controls.
                     unsafe {
                         SendMessageW(focus, BM_CLICK, None, None);
                     }
@@ -2585,6 +2674,7 @@ impl Shell {
             WM_TIMER if wparam.0 == POLL_TIMER_ID => self.on_timer(),
             WM_COMMAND => self.on_command(wparam),
             WM_DRAWITEM => {
+                // SAFETY: Windows passes a valid `DRAWITEMSTRUCT` pointer in `lparam` for `WM_DRAWITEM`.
                 if let Some(item) = unsafe { (lparam.0 as *const DRAWITEMSTRUCT).as_ref() } {
                     self.draw_item(item);
                 }
@@ -2603,6 +2693,7 @@ impl Shell {
             WM_GETMINMAXINFO => {
                 // While the settings panel is open the window cannot be made
                 // too short for it.
+                // SAFETY: Windows passes a valid mutable `MINMAXINFO` pointer in `lparam` for `WM_GETMINMAXINFO`.
                 let info = unsafe { (lparam.0 as *mut MINMAXINFO).as_mut() };
                 match (
                     info,
@@ -2616,32 +2707,42 @@ impl Shell {
                 }
             }
             WM_DPICHANGED => {
+                // SAFETY: Windows passes a valid `RECT` pointer in `lparam` for `WM_DPICHANGED`.
                 let suggested = unsafe { (lparam.0 as *const RECT).as_ref() }.copied();
                 self.on_dpi_changed(low_word(wparam.0), suggested);
             }
             WM_SETTINGCHANGE => {
                 let setting = PCWSTR(lparam.0 as *const u16);
-                if !setting.is_null()
-                    && unsafe { setting.to_string() }.ok().as_deref() == Some("ImmersiveColorSet")
-                {
+                // SAFETY: when non-null, `lparam` in `WM_SETTINGCHANGE` is a NUL-terminated UTF-16 string.
+                let is_color_set = !setting.is_null()
+                    && unsafe { setting.to_string() }.ok().as_deref() == Some("ImmersiveColorSet");
+                if is_color_set {
                     self.apply_theme();
                 }
                 return None;
             }
             WM_ACTIVATE => {
                 if low_word(wparam.0) == WA_INACTIVE {
-                    let focus = unsafe { GetFocus() };
-                    if unsafe { IsChild(hwnd, focus) }.as_bool() {
+                    // SAFETY: `GetFocus` and `IsChild` query UI-thread window handles.
+                    let (focus, is_child) = unsafe {
+                        let focus = GetFocus();
+                        (focus, IsChild(hwnd, focus).as_bool())
+                    };
+                    if is_child {
                         self.last_focus.set(focus);
                     }
                 }
                 return None;
             }
-            WM_SETFOCUS => unsafe {
-                let _ = SetFocus(Some(self.last_focus.get()));
-            },
+            WM_SETFOCUS => {
+                // SAFETY: `self.last_focus` holds a child HWND owned by `self`.
+                unsafe {
+                    let _ = SetFocus(Some(self.last_focus.get()));
+                }
+            }
             WM_CLOSE => {
                 self.write_timeouts_log();
+                // SAFETY: `hwnd` is our main window receiving `WM_CLOSE`.
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -2651,6 +2752,7 @@ impl Shell {
                 // The renderer must go before its window does.
                 let renderer = self.with_state(|state| state.renderer.take());
                 drop(renderer);
+                // SAFETY: `hwnd` is our main window being destroyed; stop the timer and exit the loop.
                 unsafe {
                     let _ = KillTimer(Some(hwnd), POLL_TIMER_ID);
                     PostQuitMessage(0);
@@ -2775,11 +2877,15 @@ fn dispatch(handler: Handler, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPAR
     }));
     match handled {
         Ok(Some(result)) => result,
-        Ok(None) => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        Ok(None) => {
+            // SAFETY: forwarding an unhandled window message to `DefWindowProcW`.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         Err(_) => {
             if let Some(shell) = shell() {
                 shell.report_panic();
             }
+            // SAFETY: forwarding a message whose handler panicked to `DefWindowProcW`.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
     }
@@ -2803,76 +2909,84 @@ unsafe extern "system" fn chart_proc(
     dispatch(Shell::on_chart_message, hwnd, msg, wparam, lparam)
 }
 
-unsafe fn load_icon(instance: HINSTANCE, size: i32, flags: IMAGE_FLAGS) -> HICON {
-    LoadImageW(
-        Some(instance),
-        w!("MAINICON"),
-        IMAGE_ICON,
-        size,
-        size,
-        flags | LR_SHARED,
-    )
+fn load_icon(instance: HINSTANCE, size: i32, flags: IMAGE_FLAGS) -> HICON {
+    // SAFETY: `w!("MAINICON")` is a static NUL-terminated resource name; `LR_SHARED`
+    // returns a shared icon handle that does not need to be destroyed.
+    unsafe {
+        LoadImageW(
+            Some(instance),
+            w!("MAINICON"),
+            IMAGE_ICON,
+            size,
+            size,
+            flags | LR_SHARED,
+        )
+    }
     .map(|handle| HICON(handle.0))
     .unwrap_or_default()
 }
 
 /// One of the notification-area icons, at the size the taskbar draws them.
 /// Not shared: a shared icon is cached at whatever size was asked for first.
-unsafe fn load_tray_icon(id: u16) -> HICON {
-    let instance: HINSTANCE = match GetModuleHandleW(None) {
-        Ok(module) => module.into(),
-        Err(_) => return HICON::default(),
-    };
-    let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
-    // A resource number travels in place of the pointer to a name.
-    let resource = PCWSTR(id as usize as *const u16);
-    LoadImageW(
-        Some(instance),
-        resource,
-        IMAGE_ICON,
-        size,
-        size,
-        IMAGE_FLAGS(0),
-    )
-    .map(|handle| HICON(handle.0))
-    .unwrap_or_default()
+fn load_tray_icon(id: u16) -> HICON {
+    // SAFETY: querying the current module handle, system metrics, and loading an
+    // embedded icon resource by integer ID.
+    unsafe {
+        let instance: HINSTANCE = match GetModuleHandleW(None) {
+            Ok(module) => module.into(),
+            Err(_) => return HICON::default(),
+        };
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForSystem());
+        // A resource number travels in place of the pointer to a name.
+        let resource = PCWSTR(id as usize as *const u16);
+        LoadImageW(
+            Some(instance),
+            resource,
+            IMAGE_ICON,
+            size,
+            size,
+            IMAGE_FLAGS(0),
+        )
+        .map(|handle| HICON(handle.0))
+        .unwrap_or_default()
+    }
 }
 
-unsafe fn register_classes(
-    instance: HINSTANCE,
-    large_icon: HICON,
-    small_icon: HICON,
-) -> Result<()> {
-    let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-    // No class background brush for either: the main window erases itself in
-    // the theme's colour and the chart paints every pixel.
-    let main = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(main_proc),
-        hInstance: instance,
-        hIcon: large_icon,
-        hIconSm: small_icon,
-        hCursor: cursor,
-        lpszClassName: MAIN_CLASS,
-        ..Default::default()
-    };
-    let chart = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        lpfnWndProc: Some(chart_proc),
-        hInstance: instance,
-        hCursor: cursor,
-        lpszClassName: CHART_CLASS,
-        ..Default::default()
-    };
-    if RegisterClassExW(&main) == 0 || RegisterClassExW(&chart) == 0 {
-        return Err(anyhow!("Failed to register the window classes"));
+fn register_classes(instance: HINSTANCE, large_icon: HICON, small_icon: HICON) -> Result<()> {
+    // SAFETY: `IDC_ARROW`, `MAIN_CLASS`, and `CHART_CLASS` are valid static identifiers;
+    // `main_proc` and `chart_proc` are `extern "system"` window procedures.
+    unsafe {
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        // No class background brush for either: the main window erases itself in
+        // the theme's colour and the chart paints every pixel.
+        let main = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(main_proc),
+            hInstance: instance,
+            hIcon: large_icon,
+            hIconSm: small_icon,
+            hCursor: cursor,
+            lpszClassName: MAIN_CLASS,
+            ..Default::default()
+        };
+        let chart = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(chart_proc),
+            hInstance: instance,
+            hCursor: cursor,
+            lpszClassName: CHART_CLASS,
+            ..Default::default()
+        };
+        if RegisterClassExW(&main) == 0 || RegisterClassExW(&chart) == 0 {
+            return Err(anyhow!("Failed to register the window classes"));
+        }
     }
     Ok(())
 }
 
 /// Sizes the window so its client area is the initial size at the DPI of the
 /// monitor it opened on.
-unsafe fn size_initial_window(main: HWND, dpi: u32) {
+fn size_initial_window(main: HWND, dpi: u32) {
     let (width, height) = ui_layout::INITIAL_CLIENT_SIZE;
     let mut rect = RECT {
         left: 0,
@@ -2880,16 +2994,19 @@ unsafe fn size_initial_window(main: HWND, dpi: u32) {
         right: ui_layout::scale(width, dpi),
         bottom: ui_layout::scale(height, dpi),
     };
-    if AdjustWindowRectExForDpi(&mut rect, MAIN_STYLE, false, WINDOW_EX_STYLE(0), dpi).is_ok() {
-        let _ = SetWindowPos(
-            main,
-            None,
-            0,
-            0,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+    // SAFETY: `rect` is a live stack `RECT` and `main` is a valid top-level HWND.
+    unsafe {
+        if AdjustWindowRectExForDpi(&mut rect, MAIN_STYLE, false, WINDOW_EX_STYLE(0), dpi).is_ok() {
+            let _ = SetWindowPos(
+                main,
+                None,
+                0,
+                0,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -2900,18 +3017,28 @@ const MAIN_STYLE: WINDOW_STYLE = WINDOW_STYLE(WS_OVERLAPPEDWINDOW.0 | WS_CLIPCHI
 /// Builds the window, starts the pingers and runs the message loop until the
 /// window is closed.
 pub fn run(engine: Engine) -> Result<()> {
-    unsafe {
-        // The folder picker is a COM object and ShellExecuteW may hand the
-        // folder to a COM shell extension; both need a single-threaded
-        // apartment. Direct2D does not care.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    // The folder picker is a COM object and ShellExecuteW may hand the
+    // folder to a COM shell extension; both need a single-threaded
+    // apartment. Direct2D does not care.
+    // SAFETY: initializing COM STA on the main UI thread before creating windows.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
-        let instance: HINSTANCE = GetModuleHandleW(None).context("Failed to init app")?.into();
-        let large_icon = load_icon(instance, 0, LR_DEFAULTSIZE);
-        let small_icon = load_icon(instance, GetSystemMetrics(SM_CXSMICON), IMAGE_FLAGS(0));
-        register_classes(instance, large_icon, small_icon)?;
+    // SAFETY: `GetModuleHandleW(None)` returns the current executable's module handle.
+    let instance: HINSTANCE = unsafe { GetModuleHandleW(None) }
+        .context("Failed to init app")?
+        .into();
+    let large_icon = load_icon(instance, 0, LR_DEFAULTSIZE);
+    // SAFETY: `GetSystemMetrics` takes only a constant index.
+    let small_icon = load_icon(
+        instance,
+        unsafe { GetSystemMetrics(SM_CXSMICON) },
+        IMAGE_FLAGS(0),
+    );
+    register_classes(instance, large_icon, small_icon)?;
 
-        let main = CreateWindowExW(
+    // SAFETY: `MAIN_CLASS` was registered above and `WINDOW_TITLE` is a static PCWSTR.
+    let main = unsafe {
+        CreateWindowExW(
             WINDOW_EX_STYLE(0),
             MAIN_CLASS,
             WINDOW_TITLE,
@@ -2925,122 +3052,135 @@ pub fn run(engine: Engine) -> Result<()> {
             Some(instance),
             None,
         )
-        .context("Failed to build UI")?;
-        let dpi = window_dpi(main);
-        let controls = create_controls(main, instance).context("Failed to build UI")?;
-        let fonts = Fonts::create(main, dpi);
+    }
+    .context("Failed to build UI")?;
+    let dpi = window_dpi(main);
+    let controls = create_controls(main, instance).context("Failed to build UI")?;
+    let fonts = Fonts::create(main, dpi);
 
-        let now = Local::now();
-        let shell = Rc::new(Shell {
-            controls,
-            tray: Tray::new(main, small_icon, large_icon),
-            taskbar_created: tray::taskbar_created_message(),
-            show_existing: show_existing_message(),
-            last_focus: Cell::new(controls.ranges[0]),
-            panic_reported: Cell::new(false),
-            dark: Cell::new(false),
-            fonts: Cell::new(fonts),
-            hairline: Cell::new(Rect::default()),
-            settings_shown: Cell::new(false),
-            rules: Cell::new([Rect::default(); MAX_RULES]),
-            field_frame: Cell::new(Rect::default()),
-            field_invalid: Cell::new(false),
-            address_views: RefCell::new(Vec::new()),
-            hot: Cell::new(HWND::default()),
-            hidden: Cell::new(false),
-            taskbar_light: Cell::new(false),
-            tray_icon: Cell::new((0, HICON::default())),
-            state: RefCell::new(State {
-                engine,
-                top: settings::DEFAULT_TOP,
-                log_folder: None,
-                start_minimized: false,
-                startup_state: StartupState::Disabled,
-                range_index: 0,
-                bucket_seconds: 1,
-                chart_width: 0,
-                last_full_update: now,
-                bars: Vec::new(),
-                outage_spans: Vec::new(),
-                window_end: chart_model::window_end(now, 1),
-                hover: None,
-                tracking_mouse: false,
-                renderer: None,
-                render_failed: false,
-                log_text: String::new(),
-                messages_shown: false,
-                rows: Vec::new(),
-                offline: false,
-                captions: Default::default(),
-                dpi,
-            }),
-        });
-        SHELL.with(|slot| *slot.borrow_mut() = Some(shell.clone()));
+    let now = Local::now();
+    let shell = Rc::new(Shell {
+        controls,
+        tray: Tray::new(main, small_icon, large_icon),
+        taskbar_created: tray::taskbar_created_message(),
+        show_existing: show_existing_message(),
+        last_focus: Cell::new(controls.ranges[0]),
+        panic_reported: Cell::new(false),
+        dark: Cell::new(false),
+        fonts: Cell::new(fonts),
+        hairline: Cell::new(Rect::default()),
+        settings_shown: Cell::new(false),
+        rules: Cell::new([Rect::default(); MAX_RULES]),
+        field_frame: Cell::new(Rect::default()),
+        field_invalid: Cell::new(false),
+        address_views: RefCell::new(Vec::new()),
+        hot: Cell::new(HWND::default()),
+        hidden: Cell::new(false),
+        taskbar_light: Cell::new(false),
+        tray_icon: Cell::new((0, HICON::default())),
+        state: RefCell::new(State {
+            engine,
+            top: settings::DEFAULT_TOP,
+            log_folder: None,
+            start_minimized: false,
+            startup_state: StartupState::Disabled,
+            range_index: 0,
+            bucket_seconds: 1,
+            chart_width: 0,
+            last_full_update: now,
+            bars: Vec::new(),
+            outage_spans: Vec::new(),
+            window_end: chart_model::window_end(now, 1),
+            hover: None,
+            tracking_mouse: false,
+            renderer: None,
+            render_failed: false,
+            log_text: String::new(),
+            messages_shown: false,
+            rows: Vec::new(),
+            offline: false,
+            captions: Default::default(),
+            dpi,
+        }),
+    });
+    SHELL.with(|slot| *slot.borrow_mut() = Some(shell.clone()));
 
-        // Every button reports the pointer, for its fill (see `button_proc`).
-        for button in controls.buttons() {
-            let original =
-                SetWindowLongPtrW(button, GWLP_WNDPROC, button_proc as *const () as isize);
-            BUTTON_PROC.store(original, Ordering::Relaxed);
-        }
-        if !controls.tips.is_invalid() {
-            // Wide enough for the sentence about local addresses on two
-            // lines; a long path wraps instead of running off the screen.
-            let width = ui_layout::scale(320, dpi) as isize;
+    // Every button reports the pointer, for its fill (see `button_proc`).
+    for button in controls.buttons() {
+        // SAFETY: `button` is a valid child button HWND and `button_proc` is a valid subclass proc.
+        let _ = unsafe { SetWindowSubclass(button, Some(button_proc), BUTTON_SUBCLASS_ID, 0) };
+    }
+    if !controls.tips.is_invalid() {
+        // Wide enough for the sentence about local addresses on two
+        // lines; a long path wraps instead of running off the screen.
+        let width = ui_layout::scale(320, dpi) as isize;
+        // SAFETY: `controls.tips` is a valid tooltip control; `TTM_SETMAXTIPWIDTH` takes an integer width.
+        unsafe {
             SendMessageW(controls.tips, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(width)));
         }
+    }
 
-        shell.apply_fonts(fonts);
-        // Rounded corners are the Windows 11 default; asking is harmless and
-        // fails cleanly on Windows 10 and Server 2022.
-        let corners = DWMWCP_ROUND;
+    shell.apply_fonts(fonts);
+    // Rounded corners are the Windows 11 default; asking is harmless and
+    // fails cleanly on Windows 10 and Server 2022.
+    let corners = DWMWCP_ROUND;
+    // SAFETY: `corners` is a live stack value matching `DWMWA_WINDOW_CORNER_PREFERENCE`.
+    unsafe {
         let _ = DwmSetWindowAttribute(
             main,
             DWMWA_WINDOW_CORNER_PREFERENCE,
             &corners as *const _ as *const c_void,
             std::mem::size_of_val(&corners) as u32,
         );
-        shell.apply_theme();
-        size_initial_window(main, dpi);
-        shell.layout();
-        let start_minimized = shell.start();
+    }
+    shell.apply_theme();
+    size_initial_window(main, dpi);
+    shell.layout();
+    let start_minimized = shell.start();
 
-        shell.tray.add();
-        if SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) == 0 {
-            return Err(anyhow!("Failed to start the polling timer"));
-        }
-        if start_minimized {
-            shell.hide_to_tray();
-        } else {
-            // As whoever started the program asked (normally: shown and active).
-            // A launcher that asks for "shown, not activated" gets that, so the
-            // window never takes the keyboard from what the user is doing. The
-            // focus goes to a control when the window is activated (WM_SETFOCUS).
+    shell.tray.add();
+    // SAFETY: `main` is a valid top-level HWND; `KillTimer` is called in `WM_DESTROY`.
+    if unsafe { SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) } == 0 {
+        return Err(anyhow!("Failed to start the polling timer"));
+    }
+    if start_minimized {
+        shell.hide_to_tray();
+    } else {
+        // As whoever started the program asked (normally: shown and active).
+        // A launcher that asks for "shown, not activated" gets that, so the
+        // window never takes the keyboard from what the user is doing. The
+        // focus goes to a control when the window is activated (WM_SETFOCUS).
+        // SAFETY: `main` is a valid top-level HWND.
+        unsafe {
             let _ = ShowWindow(main, SW_SHOWDEFAULT);
         }
+    }
 
-        shell.with_state(|state| state.engine.spawn_pingers());
+    shell.with_state(|state| state.engine.spawn_pingers());
 
-        let mut message = MSG::default();
-        // 0 is WM_QUIT and -1 an error; either way the loop is over.
-        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-            // Alt+Left goes back, as it does wherever there is a back arrow.
-            if message.message == WM_SYSKEYDOWN
-                && message.wParam.0 == VK_LEFT.0 as usize
-                && shell.settings_shown.get()
-            {
-                shell.show_settings(false);
-                continue;
-            }
-            // Gives the plain window a dialog's Tab, arrow, Enter and Esc handling.
+    let mut message = MSG::default();
+    // 0 is WM_QUIT and -1 an error; either way the loop is over.
+    // SAFETY: `message` is a live stack `MSG` used by the standard Win32 message loop on `main`.
+    while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        // Alt+Left goes back, as it does wherever there is a back arrow.
+        if message.message == WM_SYSKEYDOWN
+            && message.wParam.0 == VK_LEFT.0 as usize
+            && shell.settings_shown.get()
+        {
+            shell.show_settings(false);
+            continue;
+        }
+        // Gives the plain window a dialog's Tab, arrow, Enter and Esc handling.
+        // SAFETY: `main` and `message` are valid on the UI thread.
+        unsafe {
             if !IsDialogMessageW(main, &message).as_bool() {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
-
-        SHELL.with(|slot| slot.borrow_mut().take());
-        shell.fonts.get().delete();
     }
+
+    SHELL.with(|slot| slot.borrow_mut().take());
+    shell.fonts.get().delete();
     Ok(())
 }

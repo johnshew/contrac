@@ -3,7 +3,7 @@ name = "contrac"
 description = "ISP connection tracker"
 version = "2.0.0"
 authors = ["John Shewchuk <johnshew@users.noreply.github.com>"]
-edition = "2021"
+edition = "2024"
 repository = "https://github.com/johnshew/contrac"
 documentation= "https://github.com/johnshew/contrac"
 build= "build.rs"
@@ -33,3 +33,9 @@ windows = { version = "0.101.0", features = [
 
 [build-dependencies]
 embed-resource = "3.0.11"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

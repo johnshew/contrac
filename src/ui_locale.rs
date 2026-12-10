@@ -2,11 +2,11 @@
 //! 12 or 24 hour, the AM and PM words, separators and the short date order.
 
 use chrono::{DateTime, Datelike, Local, Timelike};
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{
-    GetDateFormatEx, GetTimeFormatEx, DATE_SHORTDATE, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+    DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
 };
+use windows::core::PCWSTR;
 
 use crate::chart_model::TimeText;
 
@@ -34,7 +34,8 @@ fn format(time: &DateTime<Local>, part: Part) -> Option<String> {
         wMilliseconds: 0,
     };
     let mut text = [0u16; 80];
-    // A null locale name is LOCALE_NAME_USER_DEFAULT.
+    // SAFETY: `fields` and `text` are stack-allocated and live for the call;
+    // a null locale name selects `LOCALE_NAME_USER_DEFAULT`.
     let length = unsafe {
         match part {
             Part::Time { seconds } => GetTimeFormatEx(
