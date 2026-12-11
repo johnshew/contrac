@@ -183,6 +183,8 @@ $describeSaved = { param($saved)
     "$providers|$($saved.LogFolder)"
 }
 $savedBefore = & $readSaved
+$previousShowWindow = $env:CONTRAC_SHOW_WINDOW
+$env:CONTRAC_SHOW_WINDOW = '1'
 try {
     $process = if ($ApplicationUserModelId) {
         Get-Process -Id ([ContracSmoke.Native]::Activate($ApplicationUserModelId))
@@ -459,6 +461,11 @@ try {
     } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $outputDirectory 'smoke.json') -Encoding utf8
     Write-Host "PASS: native startup/capture/close smoke check. Evidence: $outputDirectory"
 } finally {
+    if ($null -eq $previousShowWindow) {
+        Remove-Item Env:CONTRAC_SHOW_WINDOW -ErrorAction SilentlyContinue
+    } else {
+        $env:CONTRAC_SHOW_WINDOW = $previousShowWindow
+    }
     if ($previousDpiContext -ne [IntPtr]::Zero) {
         $null = [ContracSmoke.Native]::SetThreadDpiAwarenessContext($previousDpiContext)
     }

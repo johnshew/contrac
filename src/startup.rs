@@ -7,10 +7,10 @@
 
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use windows::core::HSTRING;
 use windows::ApplicationModel::{StartupTask, StartupTaskState};
-use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
+use windows::core::HSTRING;
 use winreg::RegKey;
+use winreg::enums::{HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE};
 
 use crate::utils;
 
@@ -34,14 +34,6 @@ impl StartupState {
 
     pub fn can_toggle(self) -> bool {
         matches!(self, StartupState::Enabled | StartupState::Disabled)
-    }
-
-    pub fn label(self) -> &'static str {
-        if self.is_enabled() {
-            "On"
-        } else {
-            "Off"
-        }
     }
 
     pub fn hint(self) -> Option<&'static str> {
@@ -193,15 +185,13 @@ mod tests {
     }
 
     #[test]
-    fn startup_state_labels_and_hints_reflect_toggleability() {
+    fn startup_state_hints_reflect_toggleability() {
         assert!(StartupState::Enabled.is_enabled());
         assert!(StartupState::Enabled.can_toggle());
-        assert_eq!(StartupState::Enabled.label(), "On");
         assert_eq!(StartupState::Enabled.hint(), None);
 
         assert!(!StartupState::Disabled.is_enabled());
         assert!(StartupState::Disabled.can_toggle());
-        assert_eq!(StartupState::Disabled.label(), "Off");
         assert_eq!(StartupState::Disabled.hint(), None);
 
         assert!(!StartupState::DisabledByUser.can_toggle());

@@ -46,6 +46,8 @@ pub struct SettingsLayout {
     pub back: Rect,
     /// "Settings", after the arrow.
     pub title: Rect,
+    /// "Reset settings", at the top right of the Settings header.
+    pub reset_settings: Rect,
     pub probes_caption: Rect,
     /// The rows in use come first; the rest are empty.
     pub rows: [AddressRow; MAX_ADDRESS_ROWS],
@@ -66,10 +68,8 @@ pub struct SettingsLayout {
     /// What is wrong with the folder that was chosen.
     pub folder_hint: Rect,
     pub startup_caption: Rect,
-    pub startup_label: Rect,
-    pub startup_toggle: Rect,
-    pub tray_label: Rect,
-    pub tray_toggle: Rect,
+    pub startup_checkbox: Rect,
+    pub tray_checkbox: Rect,
     /// Why run-at-startup cannot be changed, if Windows or policy forbids it.
     pub startup_hint: Rect,
 }
@@ -120,6 +120,7 @@ const CHART_KEEP_HEIGHT: i32 = 120;
 // The settings panel.
 const BACK_WIDTH: i32 = 30;
 const TITLE_WIDTH: i32 = 120;
+const RESET_SETTINGS_WIDTH: i32 = 96;
 const CAPTION_HEIGHT: i32 = 24;
 /// An address row is this tall when there is room, and never shorter than
 /// the minimum; the window is not allowed to get too small for that.
@@ -134,7 +135,6 @@ const RESTORE_WIDTH: i32 = 110;
 const FOLDER_ROW_HEIGHT: i32 = 30;
 const CHANGE_WIDTH: i32 = 60;
 const TOGGLE_ROW_HEIGHT: i32 = 30;
-const TOGGLE_WIDTH: i32 = 60;
 const SETTINGS_GAP: i32 = 8;
 
 /// The client size the window opens with, in DIPs.
@@ -283,12 +283,10 @@ pub fn settings_layout(
     let mut y = s(MARGIN_Y);
     let back = Rect::new(left, y, s(BACK_WIDTH).min(width), s(TOP_ROW_HEIGHT));
     let title_x = left + back.width + s(2);
-    let title = Rect::new(
-        title_x,
-        y,
-        s(TITLE_WIDTH).min(right - title_x),
-        s(TOP_ROW_HEIGHT),
-    );
+    let reset_width = s(RESET_SETTINGS_WIDTH).min((right - title_x).max(0));
+    let title_max = (right - reset_width - gap - title_x).max(0);
+    let title = Rect::new(title_x, y, s(TITLE_WIDTH).min(title_max), s(TOP_ROW_HEIGHT));
+    let reset_settings = Rect::new(right - reset_width, y, reset_width, s(TOP_ROW_HEIGHT));
     y += s(TOP_ROW_HEIGHT) + s(2) + s(4);
     let probes_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
     y += s(CAPTION_HEIGHT) + s(2);
@@ -342,14 +340,11 @@ pub fn settings_layout(
     y += s(CAPTION_HEIGHT);
     rule(y);
     y += 1;
-    let toggle_width = s(TOGGLE_WIDTH).min(width / 2);
-    let startup_label = Rect::new(left, y, width - toggle_width - gap, s(TOGGLE_ROW_HEIGHT));
-    let startup_toggle = Rect::new(right - toggle_width, y, toggle_width, s(TOGGLE_ROW_HEIGHT));
+    let startup_checkbox = Rect::new(left, y, width, s(TOGGLE_ROW_HEIGHT));
     y += s(TOGGLE_ROW_HEIGHT);
     rule(y);
     y += 1;
-    let tray_label = Rect::new(left, y, width - toggle_width - gap, s(TOGGLE_ROW_HEIGHT));
-    let tray_toggle = Rect::new(right - toggle_width, y, toggle_width, s(TOGGLE_ROW_HEIGHT));
+    let tray_checkbox = Rect::new(left, y, width, s(TOGGLE_ROW_HEIGHT));
     y += s(TOGGLE_ROW_HEIGHT);
     rule(y);
     y += 1 + s(4);
@@ -358,6 +353,7 @@ pub fn settings_layout(
     SettingsLayout {
         back,
         title,
+        reset_settings,
         probes_caption,
         rows,
         rules,
@@ -370,10 +366,8 @@ pub fn settings_layout(
         change,
         folder_hint,
         startup_caption,
-        startup_label,
-        startup_toggle,
-        tray_label,
-        tray_toggle,
+        startup_checkbox,
+        tray_checkbox,
         startup_hint,
     }
 }
@@ -477,6 +471,7 @@ mod tests {
         let mut rects = vec![
             panel.back,
             panel.title,
+            panel.reset_settings,
             panel.probes_caption,
             panel.field,
             panel.add,
@@ -487,10 +482,8 @@ mod tests {
             panel.change,
             panel.folder_hint,
             panel.startup_caption,
-            panel.startup_label,
-            panel.startup_toggle,
-            panel.tray_label,
-            panel.tray_toggle,
+            panel.startup_checkbox,
+            panel.tray_checkbox,
             panel.startup_hint,
         ];
         rects.extend_from_slice(&panel.rules);
@@ -548,10 +541,12 @@ mod tests {
         let last_scale = layout.scales[SCALE_COUNT - 1];
         assert_eq!(layout.unit.x, last_scale.x + last_scale.width + 2);
         assert_eq!(layout.more.x, layout.unit.x + layout.unit.width + 2);
-        assert!(all(&layout)
-            .iter()
-            .take(2)
-            .all(|rect| rect.y == 6 && rect.height == 26));
+        assert!(
+            all(&layout)
+                .iter()
+                .take(2)
+                .all(|rect| rect.y == 6 && rect.height == 26)
+        );
     }
 
     #[test]
@@ -614,15 +609,17 @@ mod tests {
         );
         assert_eq!(panel.rules[2].y + 1, panel.folder.y);
         assert_eq!(panel.rules[3].y, panel.folder.y + panel.folder.height);
-        assert_eq!(panel.rules[4].y + 1, panel.startup_label.y);
-        assert_eq!(panel.rules[5].y + 1, panel.tray_label.y);
+        assert_eq!(panel.rules[4].y + 1, panel.startup_checkbox.y);
+        assert_eq!(panel.rules[5].y + 1, panel.tray_checkbox.y);
         assert_eq!(
             panel.rules[6].y,
-            panel.tray_label.y + panel.tray_label.height
+            panel.tray_checkbox.y + panel.tray_checkbox.height
         );
         assert_eq!(panel.change.x + panel.change.width, 612);
-        assert_eq!(panel.startup_toggle.x + panel.startup_toggle.width, 612);
-        assert_eq!(panel.tray_toggle.x + panel.tray_toggle.width, 612);
+        assert_eq!(panel.startup_checkbox.x, 12);
+        assert_eq!(panel.startup_checkbox.x + panel.startup_checkbox.width, 612);
+        assert_eq!(panel.tray_checkbox.x, 12);
+        assert_eq!(panel.tray_checkbox.x + panel.tray_checkbox.width, 612);
         assert_eq!(panel.add.x + panel.add.width, 612);
         assert_eq!(panel.field.x + panel.field.width + 8, panel.add.x);
         assert_eq!(panel.restore.x, 12);

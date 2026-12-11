@@ -511,9 +511,11 @@ mod tests {
     fn no_samples_and_no_bars_are_both_fine() {
         let end = window_end(at(0), 1);
         let empty = VecDeque::new();
-        assert!(bucket_samples(&empty, end, 1, 3)
-            .iter()
-            .all(|bar| bar.count == 0));
+        assert!(
+            bucket_samples(&empty, end, 1, 3)
+                .iter()
+                .all(|bar| bar.count == 0)
+        );
         let mut samples = VecDeque::new();
         samples.push_back(sample(0, Some(10)));
         assert!(bucket_samples(&samples, end, 1, 0).is_empty());

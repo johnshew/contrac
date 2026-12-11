@@ -59,11 +59,7 @@ impl Theme {
     };
 
     pub fn for_dark(dark: bool) -> &'static Theme {
-        if dark {
-            &Theme::DARK
-        } else {
-            &Theme::LIGHT
-        }
+        if dark { &Theme::DARK } else { &Theme::LIGHT }
     }
 }
 

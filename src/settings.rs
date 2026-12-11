@@ -3,9 +3,9 @@
 //! changes something.
 
 use std::io::{self, ErrorKind};
+use winreg::RegKey;
 use winreg::enums::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 use winreg::types::{FromRegValue, ToRegValue};
-use winreg::RegKey;
 
 pub const PATH: &str = "SOFTWARE\\Vivitap\\Contrac";
 /// Top of the latency scale when nothing is saved: 0 means automatic
@@ -18,6 +18,72 @@ const TIME_RANGE: &str = "TimeRange";
 const PROVIDERS: &str = "Providers";
 const LOG_FOLDER: &str = "LogFolder";
 const START_MINIMIZED: &str = "StartMinimized";
+const WINDOW_PLACEMENT: &str = "WindowPlacement";
+
+/// Saved top-level window normal bounds (in Win32 workspace coordinates) and
+/// maximized state, matching `WINDOWPLACEMENT::rcNormalPosition`.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct WindowPlacement {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub maximized: bool,
+}
+
+impl WindowPlacement {
+    fn format(self) -> String {
+        format!(
+            "{},{},{},{},{}",
+            self.left,
+            self.top,
+            self.right,
+            self.bottom,
+            u8::from(self.maximized)
+        )
+    }
+
+    fn parse(raw: &str) -> io::Result<Self> {
+        let mut parts = raw.split(',');
+        let mut next_i32 = || -> io::Result<i32> {
+            parts
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(ErrorKind::InvalidData, "incomplete WindowPlacement")
+                })?
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| io::Error::new(ErrorKind::InvalidData, "invalid WindowPlacement"))
+        };
+        let left = next_i32()?;
+        let top = next_i32()?;
+        let right = next_i32()?;
+        let bottom = next_i32()?;
+        let maximized = match parts.next().map(str::trim) {
+            Some("0") => false,
+            Some("1") => true,
+            _ => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid WindowPlacement maximized flag",
+                ));
+            }
+        };
+        if parts.next().is_some() || right <= left || bottom <= top {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid WindowPlacement bounds",
+            ));
+        }
+        Ok(Self {
+            left,
+            top,
+            right,
+            bottom,
+            maximized,
+        })
+    }
+}
 
 /// Reads one value. `None` when the key or the value is absent.
 fn read<T: FromRegValue>(root: &RegKey, path: &str, name: &str) -> io::Result<Option<T>> {
@@ -150,6 +216,39 @@ pub fn taskbar_uses_light_theme(root: &RegKey) -> bool {
     )
 }
 
+/// Reads the saved window placement (`left,top,right,bottom,maximized`).
+/// `None` when nothing has been saved yet.
+pub fn load_window_placement(root: &RegKey, path: &str) -> io::Result<Option<WindowPlacement>> {
+    match read::<String>(root, path, WINDOW_PLACEMENT)? {
+        Some(raw) => WindowPlacement::parse(&raw).map(Some),
+        None => Ok(None),
+    }
+}
+
+pub fn save_window_placement(
+    root: &RegKey,
+    path: &str,
+    placement: WindowPlacement,
+) -> io::Result<()> {
+    write(root, path, WINDOW_PLACEMENT, &placement.format())
+}
+
+/// Deletes every saved Contrac preference so the application returns to its
+/// initial defaults. Leaves any unrelated values in the key untouched.
+pub fn reset_all(root: &RegKey, path: &str) -> io::Result<()> {
+    for name in [
+        TOP,
+        TIME_RANGE,
+        PROVIDERS,
+        LOG_FOLDER,
+        START_MINIMIZED,
+        WINDOW_PLACEMENT,
+    ] {
+        clear(root, path, name)?;
+    }
+    Ok(())
+}
+
 fn light_taskbar_from(system_uses_light_theme: io::Result<u32>) -> bool {
     matches!(system_uses_light_theme, Ok(value) if value != 0)
 }
@@ -213,6 +312,7 @@ mod tests {
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
         assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+        assert_eq!(load_window_placement(&test.root, &test.path).unwrap(), None);
         // Reading creates nothing.
         assert!(test.root.open_subkey(&test.path).is_err());
         let _key = test.key();
@@ -221,6 +321,62 @@ mod tests {
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
         assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+        assert_eq!(load_window_placement(&test.root, &test.path).unwrap(), None);
+    }
+
+    #[test]
+    fn window_placement_round_trips_and_validates() {
+        let test = TestKey::new();
+        // Negative coordinates are normal for monitors left of or above primary.
+        let saved = WindowPlacement {
+            left: -1200,
+            top: 40,
+            right: -400,
+            bottom: 640,
+            maximized: true,
+        };
+        save_window_placement(&test.root, &test.path, saved).unwrap();
+        assert_eq!(
+            load_window_placement(&test.root, &test.path).unwrap(),
+            Some(saved)
+        );
+
+        let key = test.key();
+        for bad in ["1,2,3", "100,100,50,200,0", "1,2,3,4,2", "a,b,c,d,0"] {
+            key.set_value(WINDOW_PLACEMENT, &bad).unwrap();
+            assert!(load_window_placement(&test.root, &test.path).is_err());
+        }
+    }
+
+    #[test]
+    fn reset_all_clears_every_saved_setting() {
+        let test = TestKey::new();
+        save_top(&test.root, &test.path, 250).unwrap();
+        save_time_range(&test.root, &test.path, 3600).unwrap();
+        save_providers(&test.root, &test.path, Some(&["1.1.1.1".into()])).unwrap();
+        save_log_folder(&test.root, &test.path, Some(r"C:\Logs")).unwrap();
+        save_start_minimized(&test.root, &test.path, true).unwrap();
+        save_window_placement(
+            &test.root,
+            &test.path,
+            WindowPlacement {
+                left: 10,
+                top: 20,
+                right: 700,
+                bottom: 520,
+                maximized: false,
+            },
+        )
+        .unwrap();
+
+        reset_all(&test.root, &test.path).unwrap();
+
+        assert_eq!(load_top(&test.root, &test.path).unwrap(), DEFAULT_TOP);
+        assert_eq!(load_time_range(&test.root, &test.path).unwrap(), None);
+        assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
+        assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
+        assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+        assert_eq!(load_window_placement(&test.root, &test.path).unwrap(), None);
     }
 
     #[test]

@@ -32,13 +32,14 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DC_BRUSH, DC_PEN,
-    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-    DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawFocusRect, DrawTextW,
-    Ellipse, EndPaint, FW_NORMAL, FillRect, GetDC, GetStockObject, GetTextExtentPoint32W,
-    GetTextFaceW, HBRUSH, HDC, HFONT, InvalidateRect, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor,
-    SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, TRANSPARENT, UpdateWindow,
+    BeginPaint, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, CreatePen, CreateSolidBrush,
+    DC_BRUSH, DC_PEN, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject,
+    DrawFocusRect, DrawTextW, Ellipse, EndPaint, FW_NORMAL, FillRect, FrameRect, GetDC,
+    GetStockObject, GetTextExtentPoint32W, GetTextFaceW, HBRUSH, HDC, HFONT, InvalidateRect,
+    LineTo, MoveToEx, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_ALLCHILDREN, RDW_ERASE,
+    RDW_INVALIDATE, RedrawWindow, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor,
+    SetDCPenColor, SetTextColor, TRANSPARENT, UpdateWindow,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -161,6 +162,7 @@ const ID_CHANGE: usize = 233;
 const ID_ADD: usize = 234;
 const ID_STARTUP_TOGGLE: usize = 235;
 const ID_TRAY_TOGGLE: usize = 236;
+const ID_RESET_SETTINGS: usize = 237;
 /// The field a new address is typed into.
 const ID_FIELD: usize = 241;
 /// One per address row: takes that address off the list.
@@ -225,6 +227,7 @@ struct Controls {
     // The settings panel.
     back: HWND,
     title: HWND,
+    reset_settings: HWND,
     probes_caption: HWND,
     addresses: [HWND; MAX_ADDRESS_ROWS],
     states: [HWND; MAX_ADDRESS_ROWS],
@@ -241,10 +244,8 @@ struct Controls {
     /// What is wrong with the folder that was chosen.
     folder_hint: HWND,
     startup_caption: HWND,
-    startup_label: HWND,
-    startup_toggle: HWND,
-    tray_label: HWND,
-    tray_toggle: HWND,
+    startup_checkbox: HWND,
+    tray_checkbox: HWND,
     startup_hint: HWND,
     status: HWND,
     loss: HWND,
@@ -258,11 +259,12 @@ impl Controls {
         let mut buttons = vec![
             self.more,
             self.back,
+            self.reset_settings,
             self.add,
             self.restore,
             self.change,
-            self.startup_toggle,
-            self.tray_toggle,
+            self.startup_checkbox,
+            self.tray_checkbox,
         ];
         buttons.extend_from_slice(&self.ranges);
         buttons.extend_from_slice(&self.scales);
@@ -390,6 +392,8 @@ struct State {
     log_folder: Option<PathBuf>,
     /// Whether to start hidden in the system tray without showing the main window.
     start_minimized: bool,
+    /// Saved window placement loaded at startup, if any.
+    initial_placement: Option<settings::WindowPlacement>,
     /// Current OS run-at-startup state.
     startup_state: StartupState,
     range_index: usize,
@@ -439,6 +443,12 @@ struct Shell {
     /// Whether the window is hidden in the notification area. Nothing is
     /// drawn then, so nothing is kept ready for drawing either.
     hidden: Cell<bool>,
+    /// Whether the window was maximized before hiding/closing.
+    was_maximized: Cell<bool>,
+    /// Enabled once initial startup placement has been applied.
+    ready_to_save_placement: Cell<bool>,
+    /// Last window placement written to the registry, to avoid redundant writes.
+    last_saved_placement: Cell<Option<settings::WindowPlacement>>,
     taskbar_light: Cell<bool>,
     /// The notification-area icon on show: its resource number (0 for the
     /// program's own icon) and its handle, which is ours to destroy.
@@ -741,8 +751,9 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     }
     let restore = button("Restore defaults", stop, ID_RESTORE)?;
     let change = button("Change", stop, ID_CHANGE)?;
-    let startup_toggle = button("Off", stop, ID_STARTUP_TOGGLE)?;
-    let tray_toggle = button("Off", stop, ID_TRAY_TOGGLE)?;
+    let startup_checkbox = button("Start with Windows", stop, ID_STARTUP_TOGGLE)?;
+    let tray_checkbox = button("Start in system tray", stop, ID_TRAY_TOGGLE)?;
+    let reset_settings = button("Reset settings", stop, ID_RESET_SETTINGS)?;
 
     let title = label("Settings", 0)?;
     let probes_caption = label("Probe addresses", 0)?;
@@ -757,8 +768,6 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     let folder = label("", SS_NOTIFY)?;
     let folder_hint = label("", 0)?;
     let startup_caption = label("Startup", 0)?;
-    let startup_label = label("Start with Windows", 0)?;
-    let tray_label = label("Start in system tray", 0)?;
     let startup_hint = label("", 0)?;
 
     let status = label("", visible)?;
@@ -815,6 +824,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         log,
         back,
         title,
+        reset_settings,
         probes_caption,
         addresses,
         states,
@@ -828,10 +838,8 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         change,
         folder_hint,
         startup_caption,
-        startup_label,
-        startup_toggle,
-        tray_label,
-        tray_toggle,
+        startup_checkbox,
+        tray_checkbox,
         startup_hint,
         status,
         loss,
@@ -1083,6 +1091,7 @@ impl Shell {
         self.field_frame.set(panel.field);
         place(controls.back, &panel.back);
         place(controls.title, &panel.title);
+        place(controls.reset_settings, &panel.reset_settings);
         place(controls.probes_caption, &panel.probes_caption);
         for (index, row) in panel.rows.iter().enumerate() {
             place(controls.addresses[index], &row.address);
@@ -1105,10 +1114,8 @@ impl Shell {
         place(controls.change, &panel.change);
         place(controls.folder_hint, &panel.folder_hint);
         place(controls.startup_caption, &panel.startup_caption);
-        place(controls.startup_label, &panel.startup_label);
-        place(controls.startup_toggle, &panel.startup_toggle);
-        place(controls.tray_label, &panel.tray_label);
-        place(controls.tray_toggle, &panel.tray_toggle);
+        place(controls.startup_checkbox, &panel.startup_checkbox);
+        place(controls.tray_checkbox, &panel.tray_checkbox);
         place(controls.startup_hint, &panel.startup_hint);
         let s = |dips: i32| ui_layout::scale(dips, dpi);
         // The edit control sits inside the outline, centred vertically.
@@ -1130,6 +1137,7 @@ impl Shell {
         let always = [
             controls.back,
             controls.title,
+            controls.reset_settings,
             controls.probes_caption,
             controls.field,
             controls.add,
@@ -1139,10 +1147,8 @@ impl Shell {
             controls.change,
             controls.folder_hint,
             controls.startup_caption,
-            controls.startup_label,
-            controls.startup_toggle,
-            controls.tray_label,
-            controls.tray_toggle,
+            controls.startup_checkbox,
+            controls.tray_checkbox,
             controls.startup_hint,
         ];
         for control in always.iter() {
@@ -1447,10 +1453,7 @@ impl Shell {
                     theme.muted,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
-            } else if hwnd == controls.title
-                || hwnd == controls.startup_label
-                || hwnd == controls.tray_label
-            {
+            } else if hwnd == controls.title {
                 draw_text(
                     dc,
                     &get_text(hwnd),
@@ -1458,6 +1461,52 @@ impl Shell {
                     theme.text,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
+            } else if hwnd == controls.startup_checkbox || hwnd == controls.tray_checkbox {
+                let checked = if hwnd == controls.startup_checkbox {
+                    self.with_state(|state| state.startup_state.is_enabled()) == Some(true)
+                } else {
+                    self.with_state(|state| state.start_minimized) == Some(true)
+                };
+                let box_size = s(14);
+                let box_left = rect.left + s(BUTTON_INSET_DIPS);
+                let box_top = (rect.top + rect.bottom - box_size) / 2;
+                let box_rect = RECT {
+                    left: box_left,
+                    top: box_top,
+                    right: box_left + box_size,
+                    bottom: box_top + box_size,
+                };
+                if checked {
+                    fill(dc, &box_rect, enabled(theme.text));
+                    let pen = CreatePen(PS_SOLID, s(2).max(1), colorref(surface));
+                    let previous_pen = SelectObject(dc, pen.into());
+                    let _ = MoveToEx(
+                        dc,
+                        box_left + box_size * 2 / 9,
+                        box_top + box_size * 5 / 9,
+                        None,
+                    );
+                    let _ = LineTo(dc, box_left + box_size * 4 / 9, box_top + box_size * 7 / 9);
+                    let _ = LineTo(dc, box_left + box_size * 7 / 9, box_top + box_size * 3 / 9);
+                    SelectObject(dc, previous_pen);
+                    let _ = DeleteObject(pen.into());
+                } else {
+                    let brush = CreateSolidBrush(colorref(enabled(theme.muted)));
+                    let _ = FrameRect(dc, &box_rect, brush);
+                    let _ = DeleteObject(brush.into());
+                }
+                let text_rect = RECT {
+                    left: box_rect.right + s(8),
+                    ..rect
+                };
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    text_rect,
+                    enabled(theme.text),
+                    DT_LEFT | DT_END_ELLIPSIS,
+                );
+                self.draw_focus(item);
             } else if hwnd == controls.hint
                 || hwnd == controls.folder_hint
                 || hwnd == controls.startup_hint
@@ -1514,6 +1563,19 @@ impl Shell {
                     text,
                     theme.muted,
                     DT_LEFT | DT_END_ELLIPSIS,
+                );
+                self.draw_focus(item);
+            } else if hwnd == controls.reset_settings {
+                let text = RECT {
+                    right: rect.right - s(BUTTON_INSET_DIPS),
+                    ..rect
+                };
+                draw_text(
+                    dc,
+                    &get_text(hwnd),
+                    text,
+                    theme.muted,
+                    DT_RIGHT | DT_END_ELLIPSIS,
                 );
                 self.draw_focus(item);
             } else {
@@ -2271,25 +2333,16 @@ impl Shell {
 
     fn refresh_startup_controls(&self) {
         let state = startup::query();
-        let start_minimized = self
-            .with_state(|s| {
-                s.startup_state = state;
-                s.start_minimized
-            })
-            .unwrap_or(false);
-        set_text(self.controls.startup_toggle, state.label());
-        // SAFETY: `startup_toggle` is a valid child HWND owned by `self`.
+        self.with_state(|s| {
+            s.startup_state = state;
+        });
+        // SAFETY: `startup_checkbox` is a valid child HWND owned by `self`.
         unsafe {
-            let _ = EnableWindow(self.controls.startup_toggle, state.can_toggle());
+            let _ = EnableWindow(self.controls.startup_checkbox, state.can_toggle());
         }
-        invalidate(self.controls.startup_toggle);
+        invalidate(self.controls.startup_checkbox);
         self.set_startup_hint(state.hint().unwrap_or(""));
-
-        set_text(
-            self.controls.tray_toggle,
-            if start_minimized { "On" } else { "Off" },
-        );
-        invalidate(self.controls.tray_toggle);
+        invalidate(self.controls.tray_checkbox);
     }
 
     fn toggle_startup(&self) {
@@ -2302,12 +2355,11 @@ impl Shell {
         match startup::set_enabled(!current.is_enabled()) {
             Ok(next) => {
                 self.with_state(|state| state.startup_state = next);
-                set_text(self.controls.startup_toggle, next.label());
-                // SAFETY: `startup_toggle` is a valid child HWND owned by `self`.
+                // SAFETY: `startup_checkbox` is a valid child HWND owned by `self`.
                 unsafe {
-                    let _ = EnableWindow(self.controls.startup_toggle, next.can_toggle());
+                    let _ = EnableWindow(self.controls.startup_checkbox, next.can_toggle());
                 }
-                invalidate(self.controls.startup_toggle);
+                invalidate(self.controls.startup_checkbox);
                 self.set_startup_hint(next.hint().unwrap_or(""));
             }
             Err(error) => {
@@ -2329,8 +2381,42 @@ impl Shell {
             settings::PATH,
             next,
         ));
-        set_text(self.controls.tray_toggle, if next { "On" } else { "Off" });
-        invalidate(self.controls.tray_toggle);
+        invalidate(self.controls.tray_checkbox);
+    }
+
+    fn reset_all_settings(&self) {
+        let current_startup = self
+            .with_state(|state| state.startup_state)
+            .unwrap_or(StartupState::Disabled);
+        let mut startup_error: Option<String> = None;
+        if current_startup.is_enabled()
+            && current_startup.can_toggle()
+            && let Err(error) = startup::set_enabled(false)
+        {
+            startup_error = Some(format!("Could not update startup setting: {}", error));
+        }
+
+        self.report_save(settings::reset_all(&registry(), settings::PATH));
+        self.last_saved_placement.set(None);
+        self.with_state(|state| {
+            state.top = settings::DEFAULT_TOP;
+            state.range_index = 0;
+            state.start_minimized = false;
+            state.log_folder = None;
+            let _ = state.engine.set_probes(engine::default_probes());
+        });
+        self.update_crash_folder();
+        self.fill_folder();
+        self.set_folder_hint("");
+        set_text(self.controls.field, "");
+        self.set_hint(None);
+        self.refresh_startup_controls();
+        if let Some(error) = startup_error {
+            self.set_startup_hint(&error);
+        }
+        self.fill_addresses();
+        self.layout();
+        self.refresh(Local::now());
     }
 
     /// The text a control's tooltip shows; none for an empty text.
@@ -2554,16 +2640,51 @@ impl Shell {
         }
     }
 
+    fn save_window_placement(&self) {
+        if !self.ready_to_save_placement.get() {
+            return;
+        }
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `self.controls.main` is a valid top-level HWND and `wp.length` is set.
+        if unsafe { GetWindowPlacement(self.controls.main, &mut wp) }.is_err() {
+            return;
+        }
+        let rc = wp.rcNormalPosition;
+        if rc.right <= rc.left || rc.bottom <= rc.top {
+            return;
+        }
+        let placement = settings::WindowPlacement {
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            maximized: self.was_maximized.get(),
+        };
+        if self.last_saved_placement.get() == Some(placement) {
+            return;
+        }
+        if settings::save_window_placement(&registry(), settings::PATH, placement).is_ok() {
+            self.last_saved_placement.set(Some(placement));
+        }
+    }
+
     fn restore_from_tray(&self) {
         if self.hidden.replace(false) {
             // Ready before the window is on screen, so it opens drawn.
             self.create_renderer();
             self.refresh(Local::now());
         }
+        let show_cmd = if self.was_maximized.get() {
+            SW_SHOWMAXIMIZED
+        } else {
+            SW_RESTORE
+        };
         // SAFETY: `main` and `chart` are valid HWNDs owned by `self`.
         unsafe {
-            let _ = ShowWindow(self.controls.main, SW_SHOW);
-            let _ = ShowWindow(self.controls.main, SW_RESTORE);
+            let _ = ShowWindow(self.controls.main, show_cmd);
             let _ = SetForegroundWindow(self.controls.main);
             let _ = UpdateWindow(self.controls.main);
             let _ = UpdateWindow(self.controls.chart);
@@ -2637,6 +2758,7 @@ impl Shell {
             (ID_CHANGE, BN_CLICKED) => self.change_log_folder(),
             (ID_STARTUP_TOGGLE, BN_CLICKED) => self.toggle_startup(),
             (ID_TRAY_TOGGLE, BN_CLICKED) => self.toggle_start_minimized(),
+            (ID_RESET_SETTINGS, BN_CLICKED) => self.reset_all_settings(),
             (id, BN_CLICKED)
                 if (ID_REMOVE_FIRST..ID_REMOVE_FIRST + MAX_ADDRESS_ROWS).contains(&id) =>
             {
@@ -2664,13 +2786,23 @@ impl Shell {
         lparam: LPARAM,
     ) -> Option<LRESULT> {
         match msg {
-            WM_SIZE => {
-                if wparam.0 as u32 == SIZE_MINIMIZED {
-                    self.hide_to_tray();
-                } else {
+            WM_SIZE => match wparam.0 as u32 {
+                SIZE_MINIMIZED => self.hide_to_tray(),
+                SIZE_MAXIMIZED => {
+                    self.was_maximized.set(true);
                     self.layout();
+                    self.save_window_placement();
                 }
-            }
+                SIZE_RESTORED => {
+                    let changed = self.was_maximized.replace(false);
+                    self.layout();
+                    if changed {
+                        self.save_window_placement();
+                    }
+                }
+                _ => self.layout(),
+            },
+            WM_EXITSIZEMOVE => self.save_window_placement(),
             WM_TIMER if wparam.0 == POLL_TIMER_ID => self.on_timer(),
             WM_COMMAND => self.on_command(wparam),
             WM_DRAWITEM => {
@@ -2741,6 +2873,7 @@ impl Shell {
                 }
             }
             WM_CLOSE => {
+                self.save_window_placement();
                 self.write_timeouts_log();
                 // SAFETY: `hwnd` is our main window receiving `WM_CLOSE`.
                 unsafe {
@@ -2832,10 +2965,16 @@ impl Shell {
             problems.push(error.to_string());
             None
         });
+        let initial_placement = settings::load_window_placement(&root, settings::PATH)
+            .unwrap_or_else(|error| {
+                problems.push(error.to_string());
+                None
+            });
         self.with_state(|state| {
             state.top = top;
             state.range_index = range_index;
             state.start_minimized = start_minimized;
+            state.initial_placement = initial_placement;
             state.log_folder = log_folder.map(PathBuf::from);
             if let Some(probes) = probes {
                 // Cannot be refused: nothing has been sampled yet.
@@ -2850,22 +2989,24 @@ impl Shell {
 
     /// Fills the window in the order the messages have always shown: the
     /// startup line, any registry problem, then "Running". Returns whether
-    /// the window should start hidden in the system tray.
-    fn start(&self) -> bool {
+    /// the window should start hidden in the system tray and any saved
+    /// placement to restore.
+    fn start(&self) -> (bool, Option<settings::WindowPlacement>) {
         let startup = utils::startup_message();
         self.with_state(|state| state.log_text = startup.clone());
         set_text(self.controls.log, &startup);
         self.load_settings();
 
-        let start_minimized = self
-            .with_state(|state| state.start_minimized)
-            .unwrap_or(false);
+        let (start_minimized, initial_placement) = self
+            .with_state(|state| (state.start_minimized, state.initial_placement))
+            .unwrap_or((false, None));
+        let start_minimized = start_minimized && std::env::var_os("CONTRAC_SHOW_WINDOW").is_none();
         if !start_minimized {
             self.create_renderer();
             self.refresh(Local::now());
         }
         self.app_log_write("Running", false);
-        start_minimized
+        (start_minimized, initial_placement)
     }
 }
 
@@ -3076,6 +3217,9 @@ pub fn run(engine: Engine) -> Result<()> {
         address_views: RefCell::new(Vec::new()),
         hot: Cell::new(HWND::default()),
         hidden: Cell::new(false),
+        was_maximized: Cell::new(false),
+        ready_to_save_placement: Cell::new(false),
+        last_saved_placement: Cell::new(None),
         taskbar_light: Cell::new(false),
         tray_icon: Cell::new((0, HICON::default())),
         state: RefCell::new(State {
@@ -3083,6 +3227,7 @@ pub fn run(engine: Engine) -> Result<()> {
             top: settings::DEFAULT_TOP,
             log_folder: None,
             start_minimized: false,
+            initial_placement: None,
             startup_state: StartupState::Disabled,
             range_index: 0,
             bucket_seconds: 1,
@@ -3136,14 +3281,44 @@ pub fn run(engine: Engine) -> Result<()> {
     shell.apply_theme();
     size_initial_window(main, dpi);
     shell.layout();
-    let start_minimized = shell.start();
+    let (start_minimized, saved_placement) = shell.start();
 
     shell.tray.add();
     // SAFETY: `main` is a valid top-level HWND; `KillTimer` is called in `WM_DESTROY`.
     if unsafe { SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) } == 0 {
         return Err(anyhow!("Failed to start the polling timer"));
     }
-    if start_minimized {
+    if let Some(saved) = saved_placement {
+        shell.last_saved_placement.set(Some(saved));
+        shell.was_maximized.set(saved.maximized);
+        let wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            showCmd: if start_minimized {
+                SW_HIDE.0 as u32
+            } else if saved.maximized {
+                SW_SHOWMAXIMIZED.0 as u32
+            } else {
+                SW_SHOWNORMAL.0 as u32
+            },
+            rcNormalPosition: RECT {
+                left: saved.left,
+                top: saved.top,
+                right: saved.right,
+                bottom: saved.bottom,
+            },
+            ..Default::default()
+        };
+        // SAFETY: `main` is a valid top-level HWND and `wp.length` is set;
+        // `SetWindowPlacement` automatically clamps off-screen coordinates onto a visible monitor.
+        let _ = unsafe { SetWindowPlacement(main, &wp) };
+        let restored_dpi = window_dpi(main);
+        if restored_dpi != dpi {
+            shell.on_dpi_changed(restored_dpi, None);
+        }
+        if start_minimized {
+            shell.hide_to_tray();
+        }
+    } else if start_minimized {
         shell.hide_to_tray();
     } else {
         // As whoever started the program asked (normally: shown and active).
@@ -3155,6 +3330,7 @@ pub fn run(engine: Engine) -> Result<()> {
             let _ = ShowWindow(main, SW_SHOWDEFAULT);
         }
     }
+    shell.ready_to_save_placement.set(true);
 
     shell.with_state(|state| state.engine.spawn_pingers());
 
