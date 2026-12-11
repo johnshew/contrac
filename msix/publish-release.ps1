@@ -35,13 +35,21 @@ if ($existing.StatusCode -ne 404) { throw 'Release already exists or cannot be c
 $existingTag = Invoke-WebRequest -Uri "$api/git/ref/tags/$tag" -Headers $headers -SkipHttpErrorCheck
 if ($existingTag.StatusCode -ne 404) { throw 'Tag already exists or cannot be checked. Inspect it before promotion.' }
 $body = @"
-Store release $version, built from $($release.sourceCommit).
+## Portable download (Windows x64)
 
-The x64 target passed the existing automated tests, builds, audit and packaging checks. See release.json for preparation results and local-approval.json for hash-bound provenance. The historical filename does not imply a new human approval requirement.
+Download **Contrac_${version}_x64.exe** and **SHA256SUMS.txt** from Assets. Copy and run the standalone executable without installing MSIX or a Visual C++ redistributable.
 
-This is a prerelease for the next gate: download, install and test these packages. The MSIX files are UNSIGNED Store-upload artifacts and cannot be installed directly. Test-sign copies with the correct publisher on approved isolated machines; do not rebuild or replace these assets. Standalone EXEs do not require MSIX signing.
+In PowerShell, run this from the download folder:
 
-Next: verify downloaded assets, retain a snapshot, and submit the same package to Microsoft Store. Earlier development direction authorizes checked-in privacy and listing changes; no repeated release sign-off is required. No Store submission is performed by this release.
+    Get-FileHash -Algorithm SHA256 -LiteralPath 'Contrac_${version}_x64.exe'
+
+Compare the hash with the entry for Contrac_${version}_x64.exe in SHA256SUMS.txt. A match verifies file integrity against the release manifest, not publisher identity. The portable executable is unsigned, so Windows SmartScreen may warn or block it.
+
+## Store-upload packages and release evidence
+
+The .msix and .msixbundle assets are unsigned Store-upload packages, not portable downloads, and cannot be installed directly. Hosted install tests sign only a copy; the original unsigned bundle is used for Store submission.
+
+Store version $version was built from $($release.sourceCommit). The x64 build passed automated tests, audit and packaging checks. See release.json for preparation results, dependencies-x64.json for DLL imports, and local-approval.json for hash-bound provenance. The historical approval filename does not imply a new human approval requirement.
 
 SHA256SUMS.txt covers the original candidate assets and release.json. The separate approval file and all uploaded assets can also be checked against GitHub's SHA256 asset digests.
 "@
