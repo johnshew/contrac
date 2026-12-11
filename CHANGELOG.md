@@ -2,7 +2,21 @@
 
 Changes you will notice, newest first.
 
-## 2.0 (in preparation)
+## 2.1
+
+- **Start with Windows** and **Start in system tray** checkboxes in Settings.
+- **Single-instance launch**: opening Connection Tracker while it is already
+  running brings the existing window to the front (including restoring it from
+  the system tray).
+- **Remembered time range and window placement**: remembers the selected chart
+  range (`1m`, `10m`, `1h`, or `24h`) and restores your window size, position,
+  and maximized state across monitors (including mixed-DPI setups).
+- **Scrollable probe address list**: keeps a compact probe region in Settings
+  that scrolls only when needed instead of growing the window.
+- **Reset settings**: one button in Settings restores default probes, log
+  folder, startup options, chart scale/range, and window size.
+
+## 2.0
 
 ### A new window
 

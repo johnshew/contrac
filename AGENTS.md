@@ -28,7 +28,8 @@ Read the smallest set of files that controls the work before editing:
 * `src/ui_win32.rs` — the window, settings panel, message loop and timer
 * `src/ui_layout.rs`, `src/ui_theme.rs`, `src/ui_locale.rs` — pure layout, light and dark colours, Windows-locale time and date text
 * `src/tray.rs` — tray icon (normal and offline, light and dark taskbar) and notifications
-* `src/settings.rs` — registry persistence: chart scale, probe addresses, log folder
+* `src/startup.rs` — Start with Windows (`StartupTask` when packaged, `HKCU` Run key when unpackaged)
+* `src/settings.rs` — registry persistence: chart scale, time range, probe addresses, log folder, start-in-tray, window placement, and reset-all
 * `src/stats.rs` — per-bucket statistics; `src/utils.rs` — Win32 and time helpers
 * `build.rs` — embeds Windows resources from `embed_resources.rc`
 * `msix/` — packaging, DLL allowlist, smoke-test, signing, and promotion scripts
@@ -37,7 +38,7 @@ Read the smallest set of files that controls the work before editing:
 ## Engineering rules
 
 * Validate on Windows with the MSVC toolchain (`x86_64-pc-windows-msvc`); Linux builds do not replace native Windows checks. Do not restore `i686-pc-windows-msvc` unless requested, and avoid assumptions that block a later ARM64 port.
-* The app is Rust 2021 written directly against Win32 through the `windows` crate, with no UI framework. Keep it that way unless the task explicitly calls for a broader change.
+* The app is Rust 2024 written directly against Win32 through the `windows` crate, with no UI framework (`unsafe_op_in_unsafe_fn = "deny"` and `clippy::undocumented_unsafe_blocks = "deny"`). Keep it that way unless the task explicitly calls for a broader change.
 * Use `--locked` dependency resolution for validation and release work; keep `Cargo.lock` changes deliberate and auditable.
 * Keep the Cargo package version and four-part Store package version distinct unless a release explicitly synchronizes them.
 * Preserve the embedded manifest, icon, static CRT behavior, and reviewed system DLL allowlist (`msix/package.ps1`). Any new DLL import requires a deployment review.
