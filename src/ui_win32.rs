@@ -2463,6 +2463,14 @@ impl Shell {
 
         self.report_save(settings::reset_all(&registry(), settings::PATH));
         self.last_saved_placement.set(None);
+        self.was_maximized.set(false);
+        // SAFETY: `self.controls.main` is a valid top-level HWND owned by `self`.
+        unsafe {
+            if IsZoomed(self.controls.main).as_bool() {
+                let _ = ShowWindow(self.controls.main, SW_RESTORE);
+            }
+        }
+        size_initial_window(self.controls.main, window_dpi(self.controls.main));
         self.with_state(|state| {
             state.top = settings::DEFAULT_TOP;
             state.range_index = 0;
@@ -2934,8 +2942,15 @@ impl Shell {
                 }
             }
             WM_DPICHANGED => {
-                // SAFETY: Windows passes a valid `RECT` pointer in `lparam` for `WM_DPICHANGED`.
-                let suggested = unsafe { (lparam.0 as *const RECT).as_ref() }.copied();
+                // Ignore the DPI-scaled suggested rect while restoring a saved
+                // placement across mixed-DPI monitors; otherwise Windows scales
+                // the already-physical saved size by the DPI ratio on every launch.
+                let suggested = if self.ready_to_save_placement.get() {
+                    // SAFETY: Windows passes a valid `RECT` pointer in `lparam` for `WM_DPICHANGED`.
+                    unsafe { (lparam.0 as *const RECT).as_ref() }.copied()
+                } else {
+                    None
+                };
                 self.on_dpi_changed(low_word(wparam.0), suggested);
             }
             WM_SETTINGCHANGE => {
@@ -3411,6 +3426,10 @@ pub fn run(engine: Engine) -> Result<()> {
         let restored_dpi = window_dpi(main);
         if restored_dpi != dpi {
             shell.on_dpi_changed(restored_dpi, None);
+            // Re-apply once the window is on the target monitor's DPI so mixed-DPI
+            // multi-monitor setups land at the exact saved coordinates and size.
+            // SAFETY: `main` is a valid top-level HWND and `wp.length` is set.
+            let _ = unsafe { SetWindowPlacement(main, &wp) };
         }
         if start_minimized {
             shell.hide_to_tray();
