@@ -107,10 +107,10 @@ gh workflow run store-release.yml --ref main -f operation=resume
   install and smoke testing via `test-release.yml`, and submits the original
   unsigned `.msixbundle` to Partner Center
   via `msix/store-cli-release.ps1`.
-- **`status`** — read-only reconciliation against the recorded submission ID.
-  Finalizes the GitHub prerelease (`isPrerelease: false`) only after Partner
-  Center reports `Published`. Dispatch `status` manually after submission; it
-  never rebuilds or repeats an upload.
+- **`status`** — checks the recorded submission ID and finalizes the GitHub
+  prerelease (`isPrerelease: false`) only after Partner Center reports
+  `Published`. Dispatch `status` manually after submission; it never rebuilds
+  or repeats an upload.
 - **`resume`** — reruns hosted signing and smoke tests against the already
   published immutable GitHub Release assets and resumes Store submission without
   rebuilding. Always run `status` first after an interruption.
@@ -126,6 +126,31 @@ and is recorded as `snapshotHash` on a new deployment. Resume requires a fresh
 hash, not a match to the original capture; status requires no snapshot evidence.
 Signed packages, screenshots, and smoke evidence are not retained as workflow
 artifacts.
+
+### Portable Download and Store Promotion
+
+`msix/prepare-release.ps1` builds the x64 release executable once.
+`msix/package.ps1` stages that same executable byte for byte in the unsigned
+`.msix`, which is wrapped in an unsigned `.msixbundle` for the Store.
+Preparation also copies the executable byte for byte to
+`Contrac_<StoreVersion>_x64.exe` and records its SHA-256 alongside the other
+candidate assets in `SHA256SUMS.txt`.
+
+`msix/publish-release.ps1` validates the candidate and uploads those exact
+files to the GitHub prerelease. Hosted install testing signs only a copy of
+the package; the original unsigned bundle is submitted to the Store. When
+`status` finalizes the GitHub Release, it marks it as latest without rewriting
+the notes or replacing the portable executable, checksum manifest, or packages.
+
+From the download folder, compute the portable executable's SHA-256 (replace
+the example filename with the one you downloaded):
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath 'Contrac_2.1.0.0_x64.exe'
+```
+
+Compare the hash with the matching entry in `SHA256SUMS.txt`. This checks
+integrity against the release manifest, not publisher identity.
 
 ### Environments, OIDC, and Test-Certificate Rotation
 

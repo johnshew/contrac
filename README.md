@@ -34,6 +34,25 @@ The easiest way is the Microsoft Store:
 
 Connection Tracker needs 64-bit Windows 10 or 11.
 
+### Portable download (Windows x64)
+
+Download `Contrac_<StoreVersion>_x64.exe` and `SHA256SUMS.txt` from the
+[latest GitHub release](https://github.com/johnshew/contrac/releases/latest).
+No installation is needed: copy the `.exe` to any folder and run it without
+MSIX or a Visual C++ redistributable. The unpackaged app still saves settings
+in the `HKCU` registry and writes logs to Documents by default.
+
+In PowerShell, run the following from the download folder, replacing the
+example filename with the asset you downloaded:
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath 'Contrac_2.1.0.0_x64.exe'
+```
+
+Compare the hash with the entry for that filename in `SHA256SUMS.txt`. A match
+verifies file integrity against the release manifest, not publisher identity.
+The portable `.exe` is unsigned, so Windows SmartScreen may warn or block it.
+
 ## Privacy
 
 Connection Tracker checks your connection by sending pings to 1.1.1.2,
