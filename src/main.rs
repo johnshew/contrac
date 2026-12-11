@@ -7,6 +7,7 @@ mod chart_d2d;
 mod chart_model;
 mod engine;
 mod settings;
+mod startup;
 mod stats;
 mod tray;
 mod ui_layout;
@@ -17,6 +18,10 @@ mod utils;
 
 fn main() -> Result<()> {
     utils::install_panic_hook();
+    let _single_instance = match ui_win32::acquire_single_instance() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
     // Until the saved settings are read, the logs go to Documents.
     utils::set_crash_folder(engine::documents_dir().ok());
     let hostname = utils::host_name().to_string_lossy().into_owned();

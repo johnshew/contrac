@@ -57,7 +57,9 @@ $systemDependencies = @(
     'api-ms-win-core-synch-l1-2-0.dll', 'bcryptprimitives.dll', 'IPHLPAPI.DLL',
     'USER32.dll', 'COMCTL32.dll', 'GDI32.dll', 'ole32.dll', 'ntdll.dll',
     # In-box since Windows 10 17763; reviewed 2026-12-09 for the Direct2D chart and DWM title bar.
-    'dwmapi.dll', 'd2d1.dll', 'dwrite.dll', 'oleaut32.dll'
+    'dwmapi.dll', 'd2d1.dll', 'dwrite.dll', 'oleaut32.dll',
+    # In-box WinRT activation API set (forwards to combase.dll); reviewed 2026-12-10 for StartupTask.
+    'api-ms-win-core-winrt-l1-1-0.dll'
 )
 $unexpected = @($dependencies | Where-Object { $_ -notin $systemDependencies })
 if ($unexpected.Count) {

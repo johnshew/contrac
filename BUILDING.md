@@ -6,7 +6,7 @@ GitHub Actions Microsoft Store release pipeline.
 ## Prerequisites
 
 - Windows 10/11 x64
-- Rust toolchain (pinned in `msix/release-config.json`, currently `1.98.1`) with the `x86_64-pc-windows-msvc` target and MSVC build tools
+- Rust toolchain (pinned in `msix/release-config.json`, currently `1.100.1`) with the `x86_64-pc-windows-msvc` target and MSVC build tools
 - Windows 10/11 SDK (`MakeAppx.exe`, `SignTool.exe`, and `dumpbin.exe`) for packaging
 - `cargo-audit` `0.22.2` for dependency auditing:
 

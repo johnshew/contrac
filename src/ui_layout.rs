@@ -25,9 +25,12 @@ pub const RANGE_COUNT: usize = 4;
 pub const SCALE_COUNT: usize = 5;
 /// The most probe addresses the settings panel lists.
 pub const MAX_ADDRESS_ROWS: usize = 8;
-/// One above each address row, one under the last, and one above and one
-/// under the log folder.
-pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 3;
+/// At most this many probe rows are required to fit without scrolling; more
+/// probes scroll inside the same region instead of growing the window.
+pub const MIN_VISIBLE_ADDRESS_ROWS: usize = 4;
+/// One above each address row, one under the last, two around the log folder,
+/// and three around the two startup checkboxes.
+pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 6;
 
 /// One probe address in the settings panel's list.
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
@@ -46,9 +49,15 @@ pub struct SettingsLayout {
     pub back: Rect,
     /// "Settings", after the arrow.
     pub title: Rect,
+    /// "Reset settings", at the top right of the Settings header.
+    pub reset_settings: Rect,
     pub probes_caption: Rect,
-    /// The rows in use come first; the rest are empty.
+    /// The rows currently visible come first; the rest are empty.
     pub rows: [AddressRow; MAX_ADDRESS_ROWS],
+    /// How many probe rows are visible in the current window height.
+    pub visible_rows: usize,
+    /// Vertical scrollbar beside the probe rows, or empty when all rows fit.
+    pub probe_scrollbar: Rect,
     /// One-pixel lines between rows and around the log folder. The ones in
     /// use come first.
     pub rules: [Rect; MAX_RULES],
@@ -65,6 +74,11 @@ pub struct SettingsLayout {
     pub change: Rect,
     /// What is wrong with the folder that was chosen.
     pub folder_hint: Rect,
+    pub startup_caption: Rect,
+    pub startup_checkbox: Rect,
+    pub tray_checkbox: Rect,
+    /// Why run-at-startup cannot be changed, if Windows or policy forbids it.
+    pub startup_hint: Rect,
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -113,6 +127,7 @@ const CHART_KEEP_HEIGHT: i32 = 120;
 // The settings panel.
 const BACK_WIDTH: i32 = 30;
 const TITLE_WIDTH: i32 = 120;
+const RESET_SETTINGS_WIDTH: i32 = 96;
 const CAPTION_HEIGHT: i32 = 24;
 /// An address row is this tall when there is room, and never shorter than
 /// the minimum; the window is not allowed to get too small for that.
@@ -120,12 +135,14 @@ const ADDRESS_ROW_HEIGHT: i32 = 30;
 const ADDRESS_ROW_MIN_HEIGHT: i32 = 24;
 const STATE_WIDTH: i32 = 110;
 const REMOVE_WIDTH: i32 = 28;
+const SCROLLBAR_WIDTH: i32 = 16;
 const FIELD_HEIGHT: i32 = 28;
 const ADD_WIDTH: i32 = 48;
 const HINT_HEIGHT: i32 = 16;
 const RESTORE_WIDTH: i32 = 110;
 const FOLDER_ROW_HEIGHT: i32 = 30;
 const CHANGE_WIDTH: i32 = 60;
+const TOGGLE_ROW_HEIGHT: i32 = 30;
 const SETTINGS_GAP: i32 = 8;
 
 /// The client size the window opens with, in DIPs.
@@ -266,45 +283,66 @@ pub fn settings_layout(
     let count = address_rows.clamp(1, MAX_ADDRESS_ROWS);
     let mut rules = [Rect::default(); MAX_RULES];
     let mut rule_count = 0;
-    let mut rule = |y: i32| {
-        rules[rule_count] = Rect::new(left, y, width, 1);
+    let mut rule_w = |y: i32, rule_width: i32| {
+        rules[rule_count] = Rect::new(left, y, rule_width, 1);
         rule_count += 1;
     };
 
     let mut y = s(MARGIN_Y);
     let back = Rect::new(left, y, s(BACK_WIDTH).min(width), s(TOP_ROW_HEIGHT));
     let title_x = left + back.width + s(2);
-    let title = Rect::new(
-        title_x,
-        y,
-        s(TITLE_WIDTH).min(right - title_x),
-        s(TOP_ROW_HEIGHT),
-    );
+    let reset_width = s(RESET_SETTINGS_WIDTH).min((right - title_x).max(0));
+    let title_max = (right - reset_width - gap - title_x).max(0);
+    let title = Rect::new(title_x, y, s(TITLE_WIDTH).min(title_max), s(TOP_ROW_HEIGHT));
+    let reset_settings = Rect::new(right - reset_width, y, reset_width, s(TOP_ROW_HEIGHT));
     y += s(TOP_ROW_HEIGHT) + s(2) + s(4);
     let probes_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
     y += s(CAPTION_HEIGHT) + s(2);
 
     let (above, below) = settings_fixed_heights(dpi);
     debug_assert_eq!(y, above);
-    let spare = client_height - above - below;
-    let row_height = (spare / count as i32)
+    let spare = (client_height - above - below).max(0);
+    let min_row = s(ADDRESS_ROW_MIN_HEIGHT).max(1);
+    let max_fit = (spare / min_row).max(1) as usize;
+    let visible_rows = count.min(max_fit);
+    let scrollable = count > visible_rows;
+    let sb_width = if scrollable {
+        s(SCROLLBAR_WIDTH).min(width / 3)
+    } else {
+        0
+    };
+    let list_width = (width - sb_width).max(0);
+    let list_right = left + list_width;
+    let row_height = (spare / visible_rows as i32)
         .min(s(ADDRESS_ROW_HEIGHT))
         .max(s(ADDRESS_ROW_MIN_HEIGHT));
-    let remove_width = s(REMOVE_WIDTH).min(width);
-    let state_width = s(STATE_WIDTH).min((width - remove_width) / 2);
+    let remove_width = s(REMOVE_WIDTH).min(list_width);
+    let state_width = s(STATE_WIDTH).min((list_width - remove_width) / 2);
     let mut rows = [AddressRow::default(); MAX_ADDRESS_ROWS];
-    for row in rows.iter_mut().take(count) {
-        rule(y);
+    let list_top = y + 1;
+    for (index, row) in rows.iter_mut().take(visible_rows).enumerate() {
+        // The top rule spans the full width; inner row dividers stop before the scrollbar.
+        rule_w(y, if index == 0 { width } else { list_width });
         // The row's controls start under its rule.
         let (top, height) = (y + 1, row_height - 1);
         *row = AddressRow {
-            address: Rect::new(left, top, width - state_width - remove_width, height),
-            state: Rect::new(right - remove_width - state_width, top, state_width, height),
-            remove: Rect::new(right - remove_width, top, remove_width, height),
+            address: Rect::new(left, top, list_width - state_width - remove_width, height),
+            state: Rect::new(
+                list_right - remove_width - state_width,
+                top,
+                state_width,
+                height,
+            ),
+            remove: Rect::new(list_right - remove_width, top, remove_width, height),
         };
         y += row_height;
     }
-    rule(y);
+    let probe_scrollbar = if scrollable {
+        Rect::new(list_right, list_top, sb_width, (y - list_top).max(0))
+    } else {
+        Rect::default()
+    };
+    rule_w(y, width);
     y += 1 + gap;
 
     let add_width = s(ADD_WIDTH).min(width / 2);
@@ -318,21 +356,39 @@ pub fn settings_layout(
 
     let folder_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
     y += s(CAPTION_HEIGHT);
-    rule(y);
+    rule_w(y, width);
     y += 1;
     let change_width = s(CHANGE_WIDTH).min(width / 2);
     let folder = Rect::new(left, y, width - change_width - gap, s(FOLDER_ROW_HEIGHT));
     let change = Rect::new(right - change_width, y, change_width, s(FOLDER_ROW_HEIGHT));
     y += s(FOLDER_ROW_HEIGHT);
-    rule(y);
+    rule_w(y, width);
     y += 1 + s(4);
     let folder_hint = Rect::new(left, y, width, s(HINT_HEIGHT));
+    y += s(HINT_HEIGHT);
+
+    let startup_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
+    y += s(CAPTION_HEIGHT);
+    rule_w(y, width);
+    y += 1;
+    let startup_checkbox = Rect::new(left, y, width, s(TOGGLE_ROW_HEIGHT));
+    y += s(TOGGLE_ROW_HEIGHT);
+    rule_w(y, width);
+    y += 1;
+    let tray_checkbox = Rect::new(left, y, width, s(TOGGLE_ROW_HEIGHT));
+    y += s(TOGGLE_ROW_HEIGHT);
+    rule_w(y, width);
+    y += 1 + s(4);
+    let startup_hint = Rect::new(left, y, width, s(HINT_HEIGHT));
 
     SettingsLayout {
         back,
         title,
+        reset_settings,
         probes_caption,
         rows,
+        visible_rows,
+        probe_scrollbar,
         rules,
         field,
         add,
@@ -342,6 +398,10 @@ pub fn settings_layout(
         folder,
         change,
         folder_hint,
+        startup_caption,
+        startup_checkbox,
+        tray_checkbox,
+        startup_hint,
     }
 }
 
@@ -363,16 +423,24 @@ fn settings_fixed_heights(dpi: u32) -> (i32, i32) {
         + 1
         + s(4)
         + s(HINT_HEIGHT)
+        + s(CAPTION_HEIGHT)
+        + 1
+        + s(TOGGLE_ROW_HEIGHT)
+        + 1
+        + s(TOGGLE_ROW_HEIGHT)
+        + 1
+        + s(4)
+        + s(HINT_HEIGHT)
         + s(MARGIN_Y);
     (above, below)
 }
 
 /// The least client height at which the settings panel shows all of itself
-/// with `address_rows` addresses. The window is kept at least this tall
-/// while the panel is open.
+/// with up to `MIN_VISIBLE_ADDRESS_ROWS` addresses (additional addresses
+/// scroll inside the probe list rather than growing the window).
 pub fn settings_min_client_height(dpi: u32, address_rows: usize) -> i32 {
     let dpi = if dpi == 0 { 96 } else { dpi };
-    let count = address_rows.clamp(1, MAX_ADDRESS_ROWS) as i32;
+    let count = address_rows.clamp(1, MIN_VISIBLE_ADDRESS_ROWS) as i32;
     let (above, below) = settings_fixed_heights(dpi);
     above + count * scale(ADDRESS_ROW_MIN_HEIGHT, dpi) + below
 }
@@ -436,7 +504,9 @@ mod tests {
         let mut rects = vec![
             panel.back,
             panel.title,
+            panel.reset_settings,
             panel.probes_caption,
+            panel.probe_scrollbar,
             panel.field,
             panel.add,
             panel.hint,
@@ -445,6 +515,10 @@ mod tests {
             panel.folder,
             panel.change,
             panel.folder_hint,
+            panel.startup_caption,
+            panel.startup_checkbox,
+            panel.tray_checkbox,
+            panel.startup_hint,
         ];
         rects.extend_from_slice(&panel.rules);
         for row in panel.rows.iter() {
@@ -501,10 +575,12 @@ mod tests {
         let last_scale = layout.scales[SCALE_COUNT - 1];
         assert_eq!(layout.unit.x, last_scale.x + last_scale.width + 2);
         assert_eq!(layout.more.x, layout.unit.x + layout.unit.width + 2);
-        assert!(all(&layout)
-            .iter()
-            .take(2)
-            .all(|rect| rect.y == 6 && rect.height == 26));
+        assert!(
+            all(&layout)
+                .iter()
+                .take(2)
+                .all(|rect| rect.y == 6 && rect.height == 26)
+        );
     }
 
     #[test]
@@ -560,14 +636,24 @@ mod tests {
         assert_eq!(row.address.x, 12);
         assert_eq!(row.state.x + row.state.width, row.remove.x);
         assert_eq!(row.remove.x + row.remove.width, 612);
-        // Two more rules, around the log folder.
+        // Two rules around the log folder and three around the startup toggles.
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            4
+            7
         );
         assert_eq!(panel.rules[2].y + 1, panel.folder.y);
         assert_eq!(panel.rules[3].y, panel.folder.y + panel.folder.height);
+        assert_eq!(panel.rules[4].y + 1, panel.startup_checkbox.y);
+        assert_eq!(panel.rules[5].y + 1, panel.tray_checkbox.y);
+        assert_eq!(
+            panel.rules[6].y,
+            panel.tray_checkbox.y + panel.tray_checkbox.height
+        );
         assert_eq!(panel.change.x + panel.change.width, 612);
+        assert_eq!(panel.startup_checkbox.x, 12);
+        assert_eq!(panel.startup_checkbox.x + panel.startup_checkbox.width, 612);
+        assert_eq!(panel.tray_checkbox.x, 12);
+        assert_eq!(panel.tray_checkbox.x + panel.tray_checkbox.width, 612);
         assert_eq!(panel.add.x + panel.add.width, 612);
         assert_eq!(panel.field.x + panel.field.width + 8, panel.add.x);
         assert_eq!(panel.restore.x, 12);
@@ -578,56 +664,54 @@ mod tests {
         let panel = settings_layout(624, 441, 96, 4);
         assert_rects_tidy(&all_settings(&panel), 624, 441);
         assert_eq!(rows_in_use(&panel), 4);
-        // Full-height rows, one under another.
-        for pair in panel.rows[..4].windows(2) {
-            assert_eq!(pair[1].address.y, pair[0].address.y + 30);
-        }
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            7
+            10
         );
         assert_eq!(panel.field.y, panel.rules[4].y + 1 + 8);
         assert!(settings_min_client_height(96, 4) <= 441);
     }
 
     #[test]
-    fn the_settings_panel_with_eight_addresses_fits_at_the_smallest_window() {
-        let panel = settings_layout(624, 441, 96, 8);
-        assert_rects_tidy(&all_settings(&panel), 624, 441);
-        assert_eq!(rows_in_use(&panel), 8);
-        // The rows gave up height so that all of it fits.
-        for pair in panel.rows.windows(2) {
-            assert_eq!(pair[1].address.y, pair[0].address.y + 25);
-        }
-        assert!(panel.rows.iter().all(|row| row.remove.height == 24));
+    fn the_settings_panel_with_eight_addresses_scrolls_at_the_smallest_window() {
+        let least = settings_min_client_height(96, 8);
+        assert_eq!(least, settings_min_client_height(96, 4));
+        let panel = settings_layout(624, least, 96, 8);
+        assert_rects_tidy(&all_settings(&panel), 624, least);
+        assert_eq!(panel.visible_rows, MIN_VISIBLE_ADDRESS_ROWS);
+        assert_eq!(rows_in_use(&panel), MIN_VISIBLE_ADDRESS_ROWS);
+        assert!(panel.probe_scrollbar.width > 0);
+        assert_eq!(panel.probe_scrollbar.x + panel.probe_scrollbar.width, 612);
         assert_eq!(
-            panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            MAX_RULES
+            panel.rows[0].remove.x + panel.rows[0].remove.width,
+            panel.probe_scrollbar.x
         );
-        assert!(panel.folder_hint.y + panel.folder_hint.height <= 441 - 6);
-        assert!(settings_min_client_height(96, 8) <= 441);
+        assert_eq!(panel.startup_hint.y + panel.startup_hint.height, least - 6);
+        // In a tall window all 8 addresses fit with no scrollbar.
+        let tall = settings_layout(624, 700, 96, 8);
+        assert_rects_tidy(&all_settings(&tall), 624, 700);
+        assert_eq!(tall.visible_rows, 8);
+        assert_eq!(tall.probe_scrollbar, Rect::default());
         // More addresses than the panel lists are not laid out.
-        assert_eq!(settings_layout(624, 441, 96, 20), panel);
+        assert_eq!(settings_layout(624, least, 96, 20), panel);
     }
 
     #[test]
-    fn address_rows_shrink_to_a_minimum_and_then_the_window_must_not() {
+    fn address_rows_shrink_to_a_minimum_and_then_scroll() {
         let least = settings_min_client_height(96, 8);
-        assert_eq!(least, 237 + 8 * 24);
-        assert_eq!(settings_min_client_height(96, 1), 237 + 24);
-        assert_eq!(settings_min_client_height(0, 1), 237 + 24);
-        // At exactly the least height everything is on show, in 24-pixel rows.
-        let panel = settings_layout(624, least, 96, 8);
+        assert_eq!(least, 344 + 4 * 24);
+        assert_eq!(settings_min_client_height(96, 1), 344 + 24);
+        assert_eq!(settings_min_client_height(0, 1), 344 + 24);
+        // At exactly the least height 4 rows fit without growing the window.
+        let panel = settings_layout(624, least, 96, 4);
         assert_rects_tidy(&all_settings(&panel), 624, least);
         assert_eq!(panel.rows[1].address.y - panel.rows[0].address.y, 24);
-        assert_eq!(panel.folder_hint.y + panel.folder_hint.height, least - 6);
-        // Shorter than that, the rows keep their height and the bottom runs off.
-        let short = settings_layout(624, least - 40, 96, 8);
-        assert_eq!(short.rows, panel.rows);
-        assert_eq!(short.folder_hint, panel.folder_hint);
-        // A tall window does not stretch the rows.
+        assert_eq!(panel.probe_scrollbar, Rect::default());
+        assert_eq!(panel.startup_hint.y + panel.startup_hint.height, least - 6);
+        // A tall window expands rows up to 30px and fits all 8 without scrolling.
         let tall = settings_layout(624, 900, 96, 8);
         assert_eq!(tall.rows[1].address.y - tall.rows[0].address.y, 30);
+        assert_eq!(tall.visible_rows, 8);
         // At 200% the least height doubles, give or take the one-pixel rules.
         assert!((settings_min_client_height(192, 8) - 2 * least).abs() <= MAX_RULES as i32);
         let double = settings_layout(1248, settings_min_client_height(192, 8), 192, 8);

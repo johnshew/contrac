@@ -12,27 +12,27 @@
 //! thread. Neither factory needs COM to be initialised on that thread.
 
 use chrono::{DateTime, Local};
-use windows::core::{w, Result};
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D_RECT_F, D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush,
-    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1DCRenderTarget,
+    ID2D1Factory, ID2D1RenderTarget, ID2D1SolidColorBrush, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_NORMAL,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT, DWRITE_PARAGRAPH_ALIGNMENT_FAR,
-    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
+    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT,
+    DWRITE_PARAGRAPH_ALIGNMENT_FAR, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
+use windows::core::{Result, w};
 
 use crate::chart_model::{self, Bar, OutageSpan, TimeText};
 
@@ -213,8 +213,11 @@ impl ChartRenderer {
     /// `width` and `height` are the window's client size in physical pixels;
     /// `dpi` is the window's DPI (96 at 100% scale).
     pub fn new(width: u32, height: u32, dpi: f32) -> Result<Self> {
+        // SAFETY: creating single-threaded Direct2D and shared DirectWrite factories
+        // requires no external pointers or COM apartment preconditions.
         let d2d: ID2D1Factory =
             unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+        // SAFETY: DirectWrite shared factory creation takes only an enum flag.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
         let y_label_format = text_format(
             &dwrite,
@@ -250,6 +253,7 @@ impl ChartRenderer {
     pub fn set_dpi(&mut self, dpi: f32) {
         self.dpi = valid_dpi(dpi);
         if let Some(device) = &self.device {
+            // SAFETY: `device.target` is a live COM render target owned by `self`.
             unsafe { device.target.SetDpi(self.dpi, self.dpi) };
         }
     }
@@ -284,6 +288,8 @@ impl ChartRenderer {
             right: self.width as i32,
             bottom: self.height as i32,
         };
+        // SAFETY: `dc` is a valid HDC for the duration of `render_once` and
+        // `bounds` is a valid stack RECT with positive dimensions.
         unsafe { device.target.BindDC(dc, &bounds)? };
         self.paint(&device.target, &device.brush, frame)?;
         // Kept only on success: after any failure the next frame rebuilds it.
@@ -299,6 +305,7 @@ impl ChartRenderer {
         brush: &ID2D1SolidColorBrush,
         frame: &ChartFrame,
     ) -> Result<()> {
+        // SAFETY: `target` is bound to a valid DC; `BeginDraw`/`Clear` are paired with `EndDraw`.
         unsafe {
             target.BeginDraw();
             target.Clear(Some(&d2d_color(frame.palette.background)));
@@ -306,12 +313,14 @@ impl ChartRenderer {
         let drawn = self.draw(target, brush, frame);
         // EndDraw must run even if drawing failed, and it is where device
         // loss is reported.
+        // SAFETY: paired with `BeginDraw` above on the same `target`.
         let ended = unsafe { target.EndDraw(None, None) };
         ended.and(drawn)
     }
 
     fn create_device(&self) -> Result<DeviceResources> {
         let target = self.create_target()?;
+        // SAFETY: `target` is a newly created live render target.
         let brush = unsafe { target.CreateSolidColorBrush(&d2d_color(Color::rgb(0)), None)? };
         Ok(DeviceResources { target, brush })
     }
@@ -331,6 +340,7 @@ impl ChartRenderer {
             dpiY: self.dpi,
             ..Default::default()
         };
+        // SAFETY: `self.d2d` is a live factory and `properties` is fully initialized.
         unsafe { self.d2d.CreateDCRenderTarget(&properties) }
     }
 
@@ -346,9 +356,11 @@ impl ChartRenderer {
         brush: &ID2D1SolidColorBrush,
         frame: &ChartFrame,
     ) -> Result<()> {
+        // SAFETY: `target` is a live COM render target.
         let size = unsafe { target.GetSize() };
         let (width, height) = (size.width, size.height);
         let (mut dpi, mut dpi_y) = (DIPS_PER_INCH, DIPS_PER_INCH);
+        // SAFETY: `dpi` and `dpi_y` are live stack `f32` out-parameters.
         unsafe { target.GetDpi(&mut dpi, &mut dpi_y) };
         let plot = match plot_area(width, height) {
             Some(plot) => plot,
@@ -471,6 +483,7 @@ impl ChartRenderer {
     fn label_width(&self, text: &str) -> f32 {
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `wide`, `self.label_format`, and `metrics` are live for the COM calls.
         let measured = unsafe {
             self.dwrite
                 .CreateTextLayout(&wide, &self.label_format, 4_096.0, 64.0)
@@ -574,11 +587,13 @@ impl ChartRenderer {
             None => return Ok(()),
         };
         let text: Vec<u16> = text.encode_utf16().collect();
+        // SAFETY: `text` and `self.label_format` are valid for the duration of the call.
         let layout = unsafe {
             self.dwrite
                 .CreateTextLayout(&text, &self.label_format, width, height)?
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live stack out-parameter.
         unsafe { layout.GetMetrics(&mut metrics)? };
         let box_width = metrics.width + 2.0 * TOOLTIP_PADDING;
         let box_height = metrics.height + 2.0 * TOOLTIP_PADDING;
@@ -606,6 +621,7 @@ impl ChartRenderer {
         );
         painter.outline_rounded(left, top, right, bottom, 4.0, frame.palette.tooltip_border);
         painter.set_color(frame.palette.tooltip_text);
+        // SAFETY: `painter.target` is between `BeginDraw`/`EndDraw`, and `layout` and `brush` are live.
         unsafe {
             painter.target.DrawTextLayout(
                 Vector2 {
@@ -631,6 +647,7 @@ struct Painter<'a> {
 
 impl Painter<'_> {
     fn set_color(&self, color: Color) {
+        // SAFETY: `self.brush` is a live COM brush belonging to `self.target`.
         unsafe { self.brush.SetColor(&d2d_color(color)) };
     }
 
@@ -647,6 +664,7 @@ impl Painter<'_> {
             right,
             bottom,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw` and `self.brush` belongs to it.
         unsafe { self.target.FillRectangle(&rect, self.brush) };
     }
 
@@ -680,6 +698,7 @@ impl Painter<'_> {
             radiusX: radius,
             radiusY: radius,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw` and `self.brush` belongs to it.
         unsafe { self.target.FillRoundedRectangle(&rounded, self.brush) };
     }
 
@@ -703,6 +722,7 @@ impl Painter<'_> {
             radiusX: radius,
             radiusY: radius,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw` and `self.brush` belongs to it.
         unsafe {
             self.target
                 .DrawRoundedRectangle(&rounded, self.brush, 1.0, None::<&ID2D1StrokeStyle>)
@@ -711,6 +731,7 @@ impl Painter<'_> {
 
     fn line(&self, from: Vector2, to: Vector2, stroke: f32, color: Color) {
         self.set_color(color);
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw` and `self.brush` belongs to it.
         unsafe {
             self.target
                 .DrawLine(from, to, self.brush, stroke, None::<&ID2D1StrokeStyle>)
@@ -724,6 +745,7 @@ impl Painter<'_> {
             radiusX: radius,
             radiusY: radius,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw` and `self.brush` belongs to it.
         unsafe { self.target.FillEllipse(&ellipse, self.brush) };
     }
 
@@ -747,6 +769,7 @@ impl Painter<'_> {
             right,
             bottom,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw`; `text`, `format`, `rect`, and `self.brush` are live.
         unsafe {
             self.target.DrawText(
                 &text,
@@ -766,6 +789,7 @@ impl Painter<'_> {
             right: plot.right,
             bottom: plot.bottom,
         };
+        // SAFETY: `self.target` is between `BeginDraw`/`EndDraw`; paired with `pop_clip`.
         unsafe {
             self.target
                 .PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED)
@@ -773,6 +797,7 @@ impl Painter<'_> {
     }
 
     fn pop_clip(&self) {
+        // SAFETY: paired with `push_clip` on the same `self.target`.
         unsafe { self.target.PopAxisAlignedClip() };
     }
 }
@@ -782,6 +807,7 @@ fn text_format(
     text_alignment: DWRITE_TEXT_ALIGNMENT,
     paragraph_alignment: DWRITE_PARAGRAPH_ALIGNMENT,
 ) -> Result<IDWriteTextFormat> {
+    // SAFETY: `dwrite` is a live factory and the font/locale literals are NUL-terminated constants.
     unsafe {
         let format = dwrite.CreateTextFormat(
             w!("Segoe UI"),
@@ -821,8 +847,8 @@ mod tests {
     use super::*;
     use chrono::TimeZone;
     use windows::Win32::Graphics::Gdi::{
-        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO,
-        BITMAPINFOHEADER, DIB_RGB_COLORS,
+        BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, SelectObject,
     };
     use windows::Win32::Graphics::Gdi::{HBITMAP, HGDIOBJ};
 
@@ -837,6 +863,8 @@ mod tests {
 
     impl Canvas {
         fn new(width: i32, height: i32) -> Canvas {
+            // SAFETY: creates a compatible memory DC and 32-bpp DIB section; `Canvas::drop`
+            // restores `previous` and destroys both the bitmap and DC.
             unsafe {
                 let dc = CreateCompatibleDC(None);
                 let info = BITMAPINFO {
@@ -867,6 +895,8 @@ mod tests {
 
         /// The pixels as `0xRRGGBB`, top row first.
         fn pixels(&self) -> Vec<u32> {
+            // SAFETY: `self.bits` points to `self.pixels` 32-bit pixels owned by `self.bitmap`,
+            // which stays alive until `Canvas::drop`.
             unsafe { std::slice::from_raw_parts(self.bits, self.pixels) }
                 .iter()
                 .map(|pixel| pixel & 0x00FF_FFFF)
@@ -876,6 +906,7 @@ mod tests {
 
     impl Drop for Canvas {
         fn drop(&mut self) {
+            // SAFETY: restores the original bitmap before deleting the DIB and DC created in `new`.
             unsafe {
                 SelectObject(self.dc, self.previous);
                 let _ = DeleteObject(self.bitmap.into());
@@ -1287,9 +1318,11 @@ mod tests {
         let dc = canvas.dc;
         drop(canvas);
         let mut renderer = ChartRenderer::new(400, 240, 96.0).unwrap();
-        assert!(renderer
-            .render(dc, &frame(&[], &[], &Palette::LIGHT, None))
-            .is_err());
+        assert!(
+            renderer
+                .render(dc, &frame(&[], &[], &Palette::LIGHT, None))
+                .is_err()
+        );
         assert!(renderer.device.is_none());
         // And the renderer still works afterwards.
         let canvas = Canvas::new(800, 480);

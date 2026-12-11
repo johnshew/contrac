@@ -1,7 +1,7 @@
 //! UI-agnostic sampling core: pingers, the sample buffer, outage tracking,
 //! running totals and the two log files. Nothing here may depend on a UI crate.
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Local};
 use directories::UserDirs;
 use std::collections::VecDeque;
@@ -9,9 +9,9 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use winping::{Buffer, Pinger};
@@ -725,10 +725,10 @@ impl Engine {
             None => return events,
         };
         self.last_results[slot] = Some(reply);
-        if let Some(rtt) = reply {
-            if self.latest_replies[slot].is_none_or(|(at, _)| tick >= at) {
-                self.latest_replies[slot] = Some((tick, rtt));
-            }
+        if let Some(rtt) = reply
+            && self.latest_replies[slot].is_none_or(|(at, _)| tick >= at)
+        {
+            self.latest_replies[slot] = Some((tick, rtt));
         }
         if !self.counts(address) {
             return events;
@@ -1528,9 +1528,11 @@ mod tests {
         let dir = temp_dir();
         let path = engine.export_samples(&dir).unwrap();
         assert_eq!(path, dir.join(engine.samples_log_name()));
-        assert!(std::fs::read_to_string(&path)
-            .unwrap()
-            .ends_with(", 10, 1.1.1.2\r\n"));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .ends_with(", 10, 1.1.1.2\r\n")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1590,11 +1592,13 @@ mod tests {
             .failures_sender
             .send((gone, "no".to_string()))
             .unwrap();
-        assert!(engine.poll()[0]
-            .problem
-            .as_deref()
-            .unwrap()
-            .contains("192.0.2.9"));
+        assert!(
+            engine.poll()[0]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("192.0.2.9")
+        );
         assert_eq!(engine.probe_states().len(), 4);
     }
 
@@ -1953,9 +1957,11 @@ mod tests {
         assert_eq!(engine.addresses.len(), 3);
         let mut out = Vec::new();
         engine.write_samples(&mut out).unwrap();
-        assert!(String::from_utf8(out)
-            .unwrap()
-            .ends_with(", 2, 10.0.0.7\r\n"));
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .ends_with(", 2, 10.0.0.7\r\n")
+        );
     }
 
     #[test]
@@ -2008,10 +2014,12 @@ mod tests {
     fn each_address_remembers_what_its_latest_probe_came_to() {
         let mut engine = engine();
         let probes = default_probes();
-        assert!(engine
-            .probe_states()
-            .iter()
-            .all(|(_, result)| result.is_none()));
+        assert!(
+            engine
+                .probe_states()
+                .iter()
+                .all(|(_, result)| result.is_none())
+        );
         engine.process_sample((probes[0], T0, Some(12)));
         engine.process_sample((probes[1], T0 + MILLI, None));
         engine.process_sample((probes[0], T0 + 1_000 * MILLI, Some(14)));
@@ -2386,9 +2394,11 @@ mod tests {
             }
         );
         assert_eq!(engine.last_reply(), None);
-        assert!(bars(&mut engine, 2)
-            .iter()
-            .all(|bar| bar.count == 0 && !bar.timeout));
+        assert!(
+            bars(&mut engine, 2)
+                .iter()
+                .all(|bar| bar.count == 0 && !bar.timeout)
+        );
         engine.process_sample((internet, stamp(1_500), Some(30)));
         engine.process_sample((router, stamp(1_600), Some(1)));
         engine.sort_samples();

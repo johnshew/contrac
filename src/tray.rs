@@ -2,18 +2,18 @@
 //! notifications. The icon belongs to a window, which receives `WM_TRAY`.
 
 use std::cell::Cell;
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_LARGE_ICON,
-    NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NINF_KEY, NIN_SELECT,
-    NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_LARGE_ICON, NIIF_USER, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, PostMessageW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, HICON, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, HICON, MF_STRING, PostMessageW,
+    RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
 };
+use windows::core::{PCWSTR, w};
 
 /// The message the icon's window receives for pointer and keyboard events.
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -31,7 +31,8 @@ pub enum MenuCommand {
     SaveSamples,
 }
 
-const MENU_ITEMS: [(MenuCommand, PCWSTR); 1] = [(MenuCommand::SaveSamples, w!("Save Samples"))];
+const MENU_ITEMS: [(MenuCommand, &str, PCWSTR); 1] =
+    [(MenuCommand::SaveSamples, "Save Samples", w!("Save Samples"))];
 
 /// What the user did to the icon.
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -188,7 +189,7 @@ impl Tray {
         // constants and the owner window outlives the `Tray`.
         unsafe {
             let menu = CreatePopupMenu().ok()?;
-            for (index, (_command, text)) in MENU_ITEMS.iter().enumerate() {
+            for (index, (_command, _label, text)) in MENU_ITEMS.iter().enumerate() {
                 let _ = AppendMenuW(menu, MF_STRING, index + 1, *text);
             }
             // Without a foreground owner the menu does not close when the
@@ -207,7 +208,7 @@ impl Tray {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             let _ = DestroyMenu(menu);
             let index = (chosen.0 as usize).checked_sub(1)?;
-            MENU_ITEMS.get(index).map(|(command, _text)| *command)
+            MENU_ITEMS.get(index).map(|(command, _, _)| *command)
         }
     }
 }
@@ -229,7 +230,7 @@ mod tests {
         assert_eq!(icon_id(false, true), 102); // tray-dark-offline
         assert_eq!(icon_id(true, false), 103); // tray-light-ok
         assert_eq!(icon_id(true, true), 104); // tray-light-offline
-                                              // The resource script must embed exactly these.
+        // The resource script must embed exactly these.
         let script = include_str!("../embed_resources.rc");
         for (id, file) in [
             (101, "tray-dark-ok"),
@@ -290,11 +291,7 @@ mod tests {
     fn the_menu_is_the_one_item_the_tray_always_had() {
         assert_eq!(MENU_ITEMS.len(), 1);
         assert_eq!(MENU_ITEMS[0].0, MenuCommand::SaveSamples);
-        // SAFETY: the text is a terminated constant string.
-        assert_eq!(
-            unsafe { MENU_ITEMS[0].1.to_string() }.unwrap(),
-            "Save Samples"
-        );
+        assert_eq!(MENU_ITEMS[0].1, "Save Samples");
     }
 
     #[test]
