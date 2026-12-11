@@ -50,8 +50,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Controls::{
     DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT,
-    ODS_SELECTED, ShowScrollBar, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW,
-    TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
+    ODS_SELECTED, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
+    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
     WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
@@ -232,6 +232,7 @@ struct Controls {
     addresses: [HWND; MAX_ADDRESS_ROWS],
     states: [HWND; MAX_ADDRESS_ROWS],
     removes: [HWND; MAX_ADDRESS_ROWS],
+    probe_scrollbar: HWND,
     /// Where a new address is typed.
     field: HWND,
     add: HWND,
@@ -438,6 +439,10 @@ struct Shell {
     /// The settings panel's address rows as they are on show. Borrowed only
     /// for as long as it takes to copy from or replace.
     address_views: RefCell<Vec<AddressView>>,
+    /// First probe index currently shown in slot 0 of the Settings probe list.
+    probe_scroll: Cell<usize>,
+    /// Number of probe rows currently visible in the Settings probe list.
+    probe_visible_rows: Cell<usize>,
     /// The button the pointer is over.
     hot: Cell<HWND>,
     /// Whether the window is hidden in the notification area. Nothing is
@@ -763,6 +768,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         *address = label("", SS_NOTIFY)?;
         *state = label("", SS_NOTIFY)?;
     }
+    let probe_scrollbar = create_child(main, instance, w!("SCROLLBAR"), "", SBS_VERT as u32, 0)?;
     let hint = label("", 0)?;
     let folder_caption = label("Log folder", 0)?;
     let folder = label("", SS_NOTIFY)?;
@@ -829,6 +835,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         addresses,
         states,
         removes,
+        probe_scrollbar,
         field,
         add,
         hint,
@@ -1087,6 +1094,11 @@ impl Shell {
         // The settings panel has the whole window to itself.
         let (address_rows, at_defaults) = self.address_list();
         let panel = ui_layout::settings_layout(width, height, dpi, address_rows);
+        let max_scroll = address_rows.saturating_sub(panel.visible_rows);
+        let prev_scroll = self.probe_scroll.get();
+        let clamped_scroll = prev_scroll.min(max_scroll);
+        let prev_visible = self.probe_visible_rows.replace(panel.visible_rows);
+        self.probe_scroll.set(clamped_scroll);
         self.rules.set(panel.rules);
         self.field_frame.set(panel.field);
         place(controls.back, &panel.back);
@@ -1098,6 +1110,7 @@ impl Shell {
             place(controls.states[index], &row.state);
             place(controls.removes[index], &row.remove);
         }
+        place(controls.probe_scrollbar, &panel.probe_scrollbar);
         place(controls.add, &panel.add);
         place(controls.hint, &panel.hint);
         // Its words line up with everything else at the left; its fill and
@@ -1155,10 +1168,18 @@ impl Shell {
             show(*control, settings);
         }
         for index in 0..MAX_ADDRESS_ROWS {
-            let used = settings && index < address_rows;
+            let used = settings && index < panel.visible_rows;
             show(controls.addresses[index], used);
             show(controls.states[index], used);
             show(controls.removes[index], used);
+        }
+        let scrollable = settings && panel.probe_scrollbar.width > 0;
+        show(controls.probe_scrollbar, scrollable);
+        if scrollable {
+            self.update_probe_scrollbar(address_rows, panel.visible_rows);
+        }
+        if settings && (clamped_scroll != prev_scroll || panel.visible_rows != prev_visible) {
+            self.sync_address_slots();
         }
         // Only when there is something to restore.
         show(controls.restore, settings && !at_defaults);
@@ -1718,10 +1739,11 @@ impl Shell {
     }
 
     fn address_view(&self, index: usize) -> Option<AddressView> {
+        let probe_index = self.probe_scroll.get() + index;
         self.address_views
             .try_borrow()
             .ok()
-            .and_then(|views| views.get(index).cloned())
+            .and_then(|views| views.get(probe_index).cloned())
     }
 
     /// How many addresses the settings panel lists, and whether they are
@@ -2194,11 +2216,13 @@ impl Shell {
             return;
         }
         if shown {
+            self.probe_scroll.set(0);
             self.fill_addresses();
             self.update_address_controls();
             self.fill_folder();
             self.refresh_startup_controls();
         } else {
+            self.probe_scroll.set(0);
             // What was half typed is dropped, and so is what was wrong.
             set_text(self.controls.field, "");
             self.set_hint(None);
@@ -2229,6 +2253,72 @@ impl Shell {
         }
     }
 
+    /// Updates the visible address row slots from `address_views` starting at
+    /// `probe_scroll`.
+    fn sync_address_slots(&self) {
+        let views = match self.address_views.try_borrow() {
+            Ok(views) => views.clone(),
+            Err(_) => return,
+        };
+        let scroll = self.probe_scroll.get();
+        let controls = &self.controls;
+        for slot in 0..MAX_ADDRESS_ROWS {
+            if let Some(view) = views.get(scroll + slot) {
+                // The words are for WM_GETTEXT and screen readers; `draw_item`
+                // draws from the view. A local address says so with its state.
+                let state = if view.local {
+                    format!("{}, {}", LOCAL_TAG, view.state_text())
+                } else {
+                    view.state_text()
+                };
+                if get_text(controls.states[slot]) != state {
+                    set_text(controls.states[slot], &state);
+                }
+                invalidate(controls.states[slot]);
+                let address = view.address.to_string();
+                let name = address_name(&address, view.local);
+                if get_text(controls.addresses[slot]) != name {
+                    set_text(controls.addresses[slot], &name);
+                    set_text(controls.removes[slot], &format!("Remove {}", address));
+                    let tip = if view.local { LOCAL_TIP } else { "" };
+                    self.set_tip(controls.addresses[slot], tip);
+                    self.set_tip(controls.states[slot], tip);
+                }
+                invalidate(controls.addresses[slot]);
+                invalidate(controls.removes[slot]);
+            }
+        }
+    }
+
+    fn update_probe_scrollbar(&self, total: usize, visible: usize) {
+        let info = SCROLLINFO {
+            cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
+            nMin: 0,
+            nMax: total.saturating_sub(1) as i32,
+            nPage: visible.max(1) as u32,
+            nPos: self.probe_scroll.get() as i32,
+            nTrackPos: 0,
+        };
+        // SAFETY: `probe_scrollbar` is a valid SCROLLBAR child HWND and `info.cbSize` is set.
+        unsafe {
+            SetScrollInfo(self.controls.probe_scrollbar, SB_CTL, &info, true);
+        }
+    }
+
+    fn set_probe_scroll(&self, next: usize) {
+        let (total, _) = self.address_list();
+        let visible = self.probe_visible_rows.get().max(1);
+        let max_scroll = total.saturating_sub(visible);
+        let clamped = next.min(max_scroll);
+        if self.probe_scroll.replace(clamped) != clamped {
+            self.sync_address_slots();
+            if total > visible {
+                self.update_probe_scrollbar(total, visible);
+            }
+        }
+    }
+
     /// Brings the address rows up to date with the engine: the list itself
     /// and what each address last answered. Returns whether the list is a
     /// different one, which needs a new layout.
@@ -2249,39 +2339,14 @@ impl Shell {
             Ok(mut current) => std::mem::replace(&mut *current, views.clone()),
             Err(_) => return false,
         };
-        let controls = &self.controls;
-        for (index, view) in views.iter().enumerate().take(MAX_ADDRESS_ROWS) {
-            let before = previous.get(index);
-            if before == Some(view) {
-                continue;
-            }
-            // The words are for WM_GETTEXT and screen readers; `draw_item`
-            // draws from the view. A local address says so with its state.
-            let state = if view.local {
-                format!("{}, {}", LOCAL_TAG, view.state_text())
-            } else {
-                view.state_text()
-            };
-            set_text(controls.states[index], &state);
-            invalidate(controls.states[index]);
-            if before.map(|before| before.address) != Some(view.address) {
-                let address = view.address.to_string();
-                set_text(
-                    controls.addresses[index],
-                    &address_name(&address, view.local),
-                );
-                set_text(controls.removes[index], &format!("Remove {}", address));
-                invalidate(controls.addresses[index]);
-                let tip = if view.local { LOCAL_TIP } else { "" };
-                self.set_tip(controls.addresses[index], tip);
-                self.set_tip(controls.states[index], tip);
-            }
-        }
         let same_list = previous.len() == views.len()
             && previous
                 .iter()
                 .zip(views.iter())
                 .all(|(before, now)| before.address == now.address);
+        if previous != views {
+            self.sync_address_slots();
+        }
         if !same_list {
             self.update_address_controls();
         }
@@ -2414,6 +2479,7 @@ impl Shell {
         if let Some(error) = startup_error {
             self.set_startup_hint(&error);
         }
+        self.probe_scroll.set(0);
         self.fill_addresses();
         self.layout();
         self.refresh(Local::now());
@@ -2447,6 +2513,12 @@ impl Shell {
             Some(Ok(_)) => {
                 set_text(self.controls.field, "");
                 self.set_hint(None);
+                // Scroll so the newly added probe is visible if the list overflows.
+                let total = self
+                    .with_state(|state| state.engine.probes().len())
+                    .unwrap_or(0);
+                let visible = self.probe_visible_rows.get().max(1);
+                self.probe_scroll.set(total.saturating_sub(visible));
                 self.address_list_changed();
             }
             Some(Err(error)) => self.set_hint(error.hint()),
@@ -2455,7 +2527,8 @@ impl Shell {
     }
 
     fn remove_address(&self, slot: usize) {
-        if self.with_state(|state| state.engine.remove_probe(slot)) == Some(true) {
+        let probe_index = self.probe_scroll.get() + slot;
+        if self.with_state(|state| state.engine.remove_probe(probe_index)) == Some(true) {
             self.address_list_changed();
         }
     }
@@ -2803,6 +2876,28 @@ impl Shell {
                 _ => self.layout(),
             },
             WM_EXITSIZEMOVE => self.save_window_placement(),
+            WM_VSCROLL if HWND(lparam.0 as *mut c_void) == self.controls.probe_scrollbar => {
+                let current = self.probe_scroll.get();
+                let page = self.probe_visible_rows.get().max(1);
+                let next = match SCROLLBAR_COMMAND(low_word(wparam.0) as i32) {
+                    SB_LINEUP => current.saturating_sub(1),
+                    SB_LINEDOWN => current.saturating_add(1),
+                    SB_PAGEUP => current.saturating_sub(page),
+                    SB_PAGEDOWN => current.saturating_add(page),
+                    SB_THUMBTRACK | SB_THUMBPOSITION => high_word(wparam.0) as usize,
+                    _ => current,
+                };
+                self.set_probe_scroll(next);
+            }
+            WM_MOUSEWHEEL if self.settings_shown.get() => {
+                let delta = high_word(wparam.0) as i16;
+                let current = self.probe_scroll.get();
+                if delta > 0 {
+                    self.set_probe_scroll(current.saturating_sub(1));
+                } else if delta < 0 {
+                    self.set_probe_scroll(current.saturating_add(1));
+                }
+            }
             WM_TIMER if wparam.0 == POLL_TIMER_ID => self.on_timer(),
             WM_COMMAND => self.on_command(wparam),
             WM_DRAWITEM => {
@@ -3215,6 +3310,8 @@ pub fn run(engine: Engine) -> Result<()> {
         field_frame: Cell::new(Rect::default()),
         field_invalid: Cell::new(false),
         address_views: RefCell::new(Vec::new()),
+        probe_scroll: Cell::new(0),
+        probe_visible_rows: Cell::new(ui_layout::MIN_VISIBLE_ADDRESS_ROWS),
         hot: Cell::new(HWND::default()),
         hidden: Cell::new(false),
         was_maximized: Cell::new(false),
