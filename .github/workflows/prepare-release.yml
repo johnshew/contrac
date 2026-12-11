@@ -48,10 +48,19 @@ jobs:
       - name: Test, audit and prepare unsigned assets
         run: ./msix/prepare-release.ps1 -Version $env:PACKAGE_VERSION
       - name: Retain candidate and provenance
+        if: ${{ !inputs.publish }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: contrac-release-candidate-${{ github.run_id }}
-          path: target/releases/**
+          path: |
+            target/releases/${{ inputs.package_version }}/*/Contrac_${{ inputs.package_version }}_x64.msix
+            target/releases/${{ inputs.package_version }}/*/Contrac_${{ inputs.package_version }}_x64.msixbundle
+            target/releases/${{ inputs.package_version }}/*/Contrac_${{ inputs.package_version }}_x64.exe
+            target/releases/${{ inputs.package_version }}/*/dependencies-x64.json
+            target/releases/${{ inputs.package_version }}/*/release.json
+            target/releases/${{ inputs.package_version }}/*/SHA256SUMS.txt
+            target/releases/${{ inputs.package_version }}/*/local-approval.json
+          retention-days: 1
           if-no-files-found: error
       - name: Publish the exact candidate to GitHub
         if: inputs.publish && github.ref == 'refs/heads/main'
@@ -66,4 +75,4 @@ jobs:
         if: ${{ !inputs.publish }}
         run: |
           'Candidate prepared only. No GitHub Release or Store submission was created.' >> $env:GITHUB_STEP_SUMMARY
-          'Next: publish GitHub assets, verify downloads, retain a snapshot, then submit to Store. Provenance is automatic; no additional human sign-off.' >> $env:GITHUB_STEP_SUMMARY
+          'Next: publish GitHub assets, verify downloads and the hosted smoke snapshot hash, then submit to Store. Provenance is automatic; no additional human sign-off.' >> $env:GITHUB_STEP_SUMMARY

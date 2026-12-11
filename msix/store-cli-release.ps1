@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Preflight', 'Submit', 'Status')][string]$Phase = 'Preflight',
-    [string]$SnapshotPath
+    [string]$SnapshotHash
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +11,10 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'store-api.ps1')
 $config = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'release-config.json') -Raw | ConvertFrom-Json
 $productId = '9P7D2CC6Q9DH'
+if ($Phase -eq 'Submit') {
+    if ($SnapshotHash -notmatch '\A[0-9a-fA-F]{64}\z') { throw 'Submit requires a verified 64-hex snapshot hash.' }
+    $SnapshotHash = $SnapshotHash.ToLowerInvariant()
+}
 
 function Invoke-StoreCli {
     param([string[]]$Arguments, [switch]$Json)
@@ -156,8 +160,10 @@ function Invoke-DeploymentApi {
         Headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
     }
     if ($null -ne $Body) { $parameters.Body = ConvertTo-Json $Body -Depth 100 -Compress; $parameters.ContentType = 'application/json' }
-    $response = Invoke-RestMethod @parameters
-    return $response
+    try { return (Invoke-RestMethod @parameters) }
+    catch [Microsoft.PowerShell.Commands.HttpResponseException] {
+        throw "GitHub deployment/release request failed (HTTP $([int]$_.Exception.Response.StatusCode)); response body withheld."
+    }
 }
 
 function Get-DeploymentStage($Deployment) {
@@ -177,7 +183,7 @@ function Set-DeploymentStage($Deployment, [string]$Stage, [string]$SubmissionId,
     if ($SubmissionId) { $body.environment_url = "https://partner.microsoft.com/en-us/dashboard/products/$productId/submissions/$SubmissionId" }
     if ($env:GITHUB_RUN_ID -match '\A[0-9]+\z') { $body.log_url = "https://github.com/johnshew/contrac/actions/runs/$env:GITHUB_RUN_ID" }
     $null = Invoke-DeploymentApi "deployments/$($Deployment.id)/statuses" 'POST' $body
-    Write-Host "Deployment $($Deployment.id): $Stage"
+    if ($State -ne 'failure') { Write-Host "Deployment $($Deployment.id): $Stage" }
 }
 
 function Get-SettingsHash($Submission) {
@@ -206,6 +212,18 @@ function Assert-OwnedPending([string]$SubmissionId) {
     }
 }
 
+function Write-StoreDeploymentReport($Deployment, [string]$Status, [switch]$Finalized) {
+    if ($Deployment.payload.version -notmatch '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0\z' -or
+        [string]$Deployment.id -notmatch '\A[1-9][0-9]*\z') { throw 'Invalid GitHub deployment report metadata.' }
+    $safeStatus = if ($Status -cin @('PendingCommit', 'CommitStarted', 'CommitFailed', 'PreProcessing', 'PreProcessingFailed',
+        'Certification', 'CertificationFailed', 'Release', 'ReleaseFailed', 'PendingPublication', 'Publishing', 'PublishFailed',
+        'Published', 'Canceled')) { $Status } else { 'Unrecognized Store status' }
+    $report = "Contrac $($Deployment.payload.version) ${Phase}: $safeStatus (GitHub deployment $($Deployment.id))."
+    if ($Finalized) { $report += ' GitHub release finalized; immutable assets unchanged.' }
+    Write-Host $report
+    if ($env:GITHUB_STEP_SUMMARY) { $report >> $env:GITHUB_STEP_SUMMARY }
+}
+
 function Complete-Deployment($Deployment, $Submission) {
     Assert-SubmissionPackages $Submission $Deployment.payload
     if ($Submission.status -cne 'Published' -or @($Submission.statusDetails.errors | Where-Object { $null -ne $_ }).Count) { throw 'Store publication is not successful.' }
@@ -216,7 +234,7 @@ function Complete-Deployment($Deployment, $Submission) {
     if ($assets.SourceCommit -cne $Deployment.sha -or $assets.Packages[0].Sha256 -cne $Deployment.payload.packageHash) { throw 'Published release artifacts differ from the deployment.' }
     $null = Invoke-DeploymentApi "releases/$($assets.ReleaseId)" 'PATCH' @{ prerelease = $false; name = "Contrac $($Deployment.payload.version)"; make_latest = 'true' }
     Set-DeploymentStage $Deployment 'Published' $Submission.id 'success'
-    if ($env:GITHUB_STEP_SUMMARY) { "Contrac $($Deployment.payload.version) Published. Submission $($Submission.id). GitHub release finalized; immutable assets unchanged." >> $env:GITHUB_STEP_SUMMARY }
+    Write-StoreDeploymentReport $Deployment 'Published' -Finalized
 }
 
 function Initialize-StoreCli {
@@ -230,7 +248,7 @@ function Initialize-StoreCli {
     $reportedVersion = if ($cliVersion -cmatch '\Av?[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:[-+][A-Za-z0-9.+-]+)?\z') { $cliVersion } else { 'unrecognized format' }
     if ($cliVersion -cne $config.storeCliInformationalVersion) { throw "Unexpected Microsoft Store CLI version: $reportedVersion." }
     if ($env:GITHUB_ACTIONS -eq 'true') {
-        $null = Invoke-StoreCli -Arguments @('reconfigure', '--tenantId', $env:STORE_TENANT_ID, '--clientId', $env:STORE_CLIENT_ID, '--sellerId', $env:STORE_SELLER_ID, '--clientAssertion', '--verbose')
+        $null = Invoke-StoreCli -Arguments @('reconfigure', '--tenantId', $env:STORE_TENANT_ID, '--clientId', $env:STORE_CLIENT_ID, '--sellerId', $env:STORE_SELLER_ID, '--clientAssertion')
     }
     $null = Invoke-StoreCli -Arguments @('settings', '--enableTelemetry', 'false')
 }
@@ -268,7 +286,13 @@ if ($Phase -eq 'Preflight') {
         $application = Get-CliApplication
         $submission = Get-CliSubmission
         Assert-CliBaseline $application $submission
-    } catch { $failures.Add('Store access/baseline: ' + $_.Exception.Message) }
+    } catch {
+        $codes = @([regex]::Matches($_.Exception.Message, '\b(?:HTTP [1-5][0-9]{2}|exit -?[0-9]{1,10}|AADSTS[0-9]{4,9})\b') |
+            ForEach-Object Value | Sort-Object -Unique)
+        $diagnostic = 'Store access/baseline verification failed. Check the CLI, OIDC configuration and Partner Center baseline.'
+        if ($codes.Count) { $diagnostic += ' Diagnostic codes: ' + ($codes -join ', ') + '.' }
+        $failures.Add($diagnostic)
+    }
     if ($failures.Count) {
         if ($env:GITHUB_STEP_SUMMARY) {
             'Release preflight failed before build or publication:' >> $env:GITHUB_STEP_SUMMARY
@@ -299,10 +323,10 @@ if ($Phase -eq 'Status') {
         if ($submission.status -eq 'Published') { Complete-Deployment $deployment $submission; continue }
         if ($submission.status -match 'Failed\z' -or $submission.status -eq 'Canceled') {
             Set-DeploymentStage $deployment $submission.status $submission.id 'failure'
-            throw "Store submission $($submission.id) failed: $($submission.status). Inspect the linked Partner Center submission; do not republish blindly."
+            Write-StoreDeploymentReport $deployment $submission.status
+            throw 'Store publication failed. Inspect the GitHub deployment before retrying.'
         }
-        Write-Host "Contrac $($deployment.payload.version): $($submission.status), submission $($submission.id)."
-        if ($env:GITHUB_STEP_SUMMARY) { "Contrac $($deployment.payload.version): $($submission.status), submission $($submission.id)." >> $env:GITHUB_STEP_SUMMARY }
+        Write-StoreDeploymentReport $deployment $submission.status
     }
     return
 }
@@ -314,7 +338,6 @@ if ($Phase -eq 'Submit') {
         if ((Get-DeploymentStage $other).Stage -ne 'Published') { throw 'Another deployment remains unresolved; do not create a competing submission.' }
     }
     if (-not $matching.Count) {
-        if (-not $SnapshotPath -or -not (Test-Path -LiteralPath $SnapshotPath -PathType Leaf) -or [IO.Path]::GetExtension($SnapshotPath) -notin @('.png', '.jpg', '.jpeg')) { throw 'The existing package workflow must supply a snapshot.' }
         $application = Get-CliApplication
         $submission = Get-CliSubmission
         Assert-CliBaseline $application $submission
@@ -324,7 +347,7 @@ if ($Phase -eq 'Submit') {
             schemaVersion = 1; version = $config.storeVersion; packageName = $assets.Packages[0].Name
             packageHash = $assets.Packages[0].Sha256; baselineId = $submission.id; baselineSettingsHash = $baselineHash
             expectedSettingsHash = Get-SettingsHash $submission
-            snapshotHash = (Get-FileHash -LiteralPath $SnapshotPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            snapshotHash = $SnapshotHash
         }
         $deployment = Invoke-DeploymentApi 'deployments' 'POST' @{
             ref = $assets.SourceCommit; task = 'contrac-release'; auto_merge = $false; required_contexts = @()
@@ -396,7 +419,10 @@ if ($Phase -eq 'Submit') {
     Assert-SubmissionPackages $submission $deployment.payload
     if ($submission.status -eq 'Published') { Complete-Deployment $deployment $submission; return }
     if ($submission.status -ne 'PendingCommit') {
-        if ($checkpoint.Stage -notin @('CommitRequested', 'CommitAccepted') -or $submission.status -notin @('CommitStarted', 'PreProcessing', 'Certification', 'Release', 'PendingPublication', 'Publishing')) { throw "Unexpected Store state: $($submission.status)." }
+        if ($checkpoint.Stage -notin @('CommitRequested', 'CommitAccepted') -or $submission.status -notin @('CommitStarted', 'PreProcessing', 'Certification', 'Release', 'PendingPublication', 'Publishing')) {
+            Write-StoreDeploymentReport $deployment $submission.status
+            throw 'Unexpected Store state; inspect the GitHub deployment before retrying.'
+        }
         Set-DeploymentStage $deployment 'CommitAccepted' $submission.id
         return
     }

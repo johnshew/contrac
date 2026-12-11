@@ -26,6 +26,20 @@ cargo fmt --check
 cargo audit
 ```
 
+## CI Triggers
+
+- **Windows:** Pull requests and pushes to `main` or `master` skip the build
+  when changes are limited to Markdown, Dependabot config, or the audit and
+  leak-check workflows. `v*` tags and manual runs still build.
+- **RustSec:** Pull requests and pushes to `main` or `master` run the audit
+  only for changes to `Cargo.toml`, `Cargo.lock`, or the audit workflow.
+  `v*` tags and manual runs still audit; there is no scheduled run.
+- **Leak check:** Runs on pull requests and pushes to `main`. Fork PRs use the
+  built-in host marker only; trusted events also require private patterns.
+- **Dependabot:** Opens grouped version updates monthly, one group per ecosystem.
+
+Windows and RustSec cancel superseded runs of the same workflow, event, and ref.
+
 ## Packaging and Smoke Testing
 
 `msix/package.ps1` packages an already-built x64 release executable into an
@@ -89,8 +103,8 @@ gh workflow run store-release.yml --ref main -f operation=resume
 - **`publish`** — runs `preflight` + `signing-preflight`, builds/tests/audits
   and packages once via `prepare-release.yml`, publishes an immutable GitHub
   prerelease (`store-v<Version>`), downloads and signs a copy for hosted
-  install + smoke testing via `test-release.yml` (requiring the captured
-  snapshot), and submits the original unsigned `.msixbundle` to Partner Center
+  install and smoke testing via `test-release.yml`, and submits the original
+  unsigned `.msixbundle` to Partner Center
   via `msix/store-cli-release.ps1`.
 - **`status`** — read-only reconciliation against the recorded submission ID.
   Finalizes the GitHub prerelease (`isPrerelease: false`) only after Partner
@@ -99,6 +113,18 @@ gh workflow run store-release.yml --ref main -f operation=resume
 - **`resume`** — reruns hosted signing and smoke tests against the already
   published immutable GitHub Release assets and resumes Store submission without
   rebuilding. Always run `status` first after an interruption.
+
+A manual, prepare-only run retains just the seven unsigned candidate and
+provenance files as a workflow artifact for one day. The publish path does not
+upload a candidate workflow artifact.
+
+Signing and installation run in separate steps on one hosted `test-signing`
+runner. Both smoke attempts must produce a fresh, non-empty snapshot matching
+its evidence hash. The final SHA-256 passes to the Store job as `snapshot_hash`
+and is recorded as `snapshotHash` on a new deployment. Resume requires a fresh
+hash, not a match to the original capture; status requires no snapshot evidence.
+Signed packages, screenshots, and smoke evidence are not retained as workflow
+artifacts.
 
 ### Environments, OIDC, and Test-Certificate Rotation
 
@@ -127,6 +153,13 @@ gh workflow run store-release.yml --ref main -f operation=resume
   inspection rather than deleting a draft or replacing release assets.
 - **No secret or SAS leakage.** Never print or upload raw Store CLI output,
   submission JSON (which may contain SAS URLs), PFX files, passwords, or tokens.
+- **Redacted Store diagnostics.** Store jobs register identifier masks before
+  the publisher action. Release logs and summaries use operation labels, safe
+  diagnostic codes, and GitHub deployment references rather than Store
+  submission IDs or request URLs. Runtime masking is not retroactive and
+  does not make repository variables private. On a public repository, GitHub
+  deployment payloads and status metadata can still expose the Store baseline
+  ID and the Partner Center submission link; the state machine uses both.
 - **Human boundaries.** Account configuration, Partner Center legal acceptance,
   and MFA remain human actions. Recorded skipped checks must be labeled
   `skipped`, never `passed`.
