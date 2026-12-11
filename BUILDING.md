@@ -32,7 +32,7 @@ cargo audit
 unsigned `.msix` under `target/`. It does not build, test, sign, or publish:
 
 ```powershell
-.\msix\package.ps1 -Architecture x64 -Version 2.0.0.0
+.\msix\package.ps1 -Architecture x64 -Version 2.1.0.0
 ```
 
 The packaging script enforces two binary invariants:
