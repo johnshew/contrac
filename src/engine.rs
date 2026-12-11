@@ -407,6 +407,8 @@ pub struct Engine {
     unsaved_outages: Vec<(DateTime<Local>, DateTime<Local>)>,
     /// Notified outages that have ended, oldest first.
     outages: Vec<Outage>,
+    first_outage_sequence: u64,
+    started_at: DateTime<Local>,
     samples_receiver: Receiver<TimedSample>,
     samples_sender: Sender<TimedSample>,
     /// Pinger threads that could not start say so here: the address and why.
@@ -446,6 +448,8 @@ impl Engine {
             last_results: vec![None; PROVIDERS.len()],
             unsaved_outages: Vec::new(),
             outages: Vec::new(),
+            first_outage_sequence: 0,
+            started_at: started,
             samples_receiver,
             samples_sender,
             failures_receiver,
@@ -523,6 +527,14 @@ impl Engine {
     /// Notified outages that have ended, oldest first.
     pub fn outages(&self) -> &[Outage] {
         &self.outages
+    }
+
+    pub fn first_outage_sequence(&self) -> u64 {
+        self.first_outage_sequence
+    }
+
+    pub fn started_at(&self) -> DateTime<Local> {
+        self.started_at
     }
 
     /// Every stored sample, whether it counts or not.
@@ -750,6 +762,7 @@ impl Engine {
                     ));
                     if self.outages.len() >= MAX_OUTAGES {
                         self.outages.remove(0);
+                        self.first_outage_sequence += 1;
                     }
                     self.outages.push(Outage { start, end });
                 }
@@ -1357,6 +1370,7 @@ mod tests {
             engine.process_sample(sample(base + 3_000, Some(10)));
         }
         assert_eq!(engine.outages().len(), MAX_OUTAGES);
+        assert_eq!(engine.first_outage_sequence(), 3);
         assert_eq!(
             engine.outages()[0].start,
             utils::timestamp_to_datetime(stamp(30_000))
@@ -1426,6 +1440,7 @@ mod tests {
     fn log_names_carry_host_and_start_time() {
         let started = utils::timestamp_to_datetime(T0);
         let engine = Engine::new("host", started);
+        assert_eq!(engine.started_at(), started);
         let identifier = format!("host {}", started.format("%Y-%m-%d %H-%M-%S-%3f %z"));
         assert_eq!(
             engine.samples_log_name(),

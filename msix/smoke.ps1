@@ -232,6 +232,27 @@ try {
     }
     if ($log[0].Text -match 'Registry (loading|saving) issue') { throw 'Startup reported a registry error.' }
     $visible = { param($control) [ContracSmoke.Native]::IsWindowVisible($control.Handle) }
+    $incidentHeader = @($controls | Where-Object { $_.Class -eq 'Static' -and $_.Text -cmatch '\AIncident log started:' })
+    if ($incidentHeader.Count -ne 1 -or -not (& $visible $incidentHeader[0])) {
+        throw 'Missing one visible incident header.'
+    }
+    $headerFields = [regex]::Match($incidentHeader[0].Text,
+        '\AIncident log started: \S[^\r\n]*[^\S\r\n]+\S[^\r\n]*\r\nContrac version: (\S[^\r\n]*)\z')
+    if (-not $headerFields.Success) {
+        throw 'Missing visible incident header with its start date, time and version.'
+    }
+    $incidentVersion = $headerFields.Groups[1].Value
+    $startupLine = ($log[0].Text -split '\r?\n')[0]
+    $expectedIncidentVersion = switch -CaseSensitive -Regex ($startupLine) {
+        '^Starting Contrac release (\d+\.\d+\.\d+\.\d+)$' { $Matches[1]; break }
+        '^Starting Contrac (\S+) \(unpackaged\)$' { $Matches[1]; break }
+        '^Starting Contrac \(release unavailable: (.+)\)$' { "unavailable: $($Matches[1])"; break }
+        default { throw 'Unexpected startup version wording.' }
+    }
+    if ($incidentVersion -cne $expectedIncidentVersion) { throw 'Incident header and startup line report different versions.' }
+    if (@($controls | Where-Object { $_.Class -eq 'ScrollBar' -and (& $visible $_) }).Count -ne 0) {
+        throw 'A scrollbar is shown in the empty incident log.'
+    }
     $buttons = @{}
     $chartButtons = @('1m', '10m', '1h', '24h', 'auto', '50', '100', '250', '1000', 'More actions')
     # "Restore defaults" is only on show when the list is not the defaults.
@@ -255,7 +276,7 @@ try {
     $loss = @($controls | Where-Object { $_.Class -eq 'Static' -and $_.Text -cmatch $lossPattern })
     if ($loss.Count -ne 1 -or -not (& $visible $loss[0])) { throw 'Missing control: loss figure' }
     # Everything the chart view shows, which the settings panel takes the place of.
-    $chartView = @($chartButtons | ForEach-Object { $buttons[$_] }) + $unit[0] + $chart[0] + $status[0] + $loss[0]
+    $chartView = @($chartButtons | ForEach-Object { $buttons[$_] }) + $unit[0] + $chart[0] + $status[0] + $loss[0] + $incidentHeader[0]
 
     # The settings panel: opened with its menu command (230), which changes nothing by
     # itself. Nothing is typed, and nothing pressed except the way back, so no setting
@@ -345,6 +366,28 @@ try {
     foreach ($control in ($panelAlways + $buttons['Restore defaults'])) {
         if (& $visible $control) { throw "Settings control stayed on show: $($control.Text)" }
     }
+    $assertBelowChart = { param($control)
+        $chartRect = New-Object ContracSmoke.Native+Rectangle
+        $panelRect = New-Object ContracSmoke.Native+Rectangle
+        $statusRect = New-Object ContracSmoke.Native+Rectangle
+        if (-not [ContracSmoke.Native]::GetWindowRect($chart[0].Handle, [ref]$chartRect) -or
+            -not [ContracSmoke.Native]::GetWindowRect($control.Handle, [ref]$panelRect) -or
+            -not [ContracSmoke.Native]::GetWindowRect($status[0].Handle, [ref]$statusRect) -or
+            $panelRect.Top -lt $chartRect.Bottom -or $panelRect.Bottom -gt $statusRect.Top -or
+            $panelRect.Top -ge $panelRect.Bottom) {
+            throw 'The active panel overlaps the chart or status line, or has no height.'
+        }
+    }
+    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not open Messages.' }
+    if (-not (& $waitFor { (& $visible $log[0]) -and -not (& $visible $incidentHeader[0]) })) {
+        throw 'Messages did not replace the incident header.'
+    }
+    & $assertBelowChart $log[0]
+    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not close Messages.' }
+    if (-not (& $waitFor { -not (& $visible $log[0]) -and (& $visible $incidentHeader[0]) })) {
+        throw 'Closing Messages did not restore the incident header.'
+    }
+    & $assertBelowChart $incidentHeader[0]
     $rectangle = New-Object ContracSmoke.Native+Rectangle
     if (-not [ContracSmoke.Native]::GetWindowRect($window, [ref]$rectangle)) { throw 'Cannot measure window.' }
     if ($PSBoundParameters.ContainsKey('WindowWidth')) {
