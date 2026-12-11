@@ -1,0 +1,35 @@
+name: Public repository leak check
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  leak-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Scan tracked files without printing matches
+        shell: bash
+        env:
+          # Newline-separated EREs for private board URLs and repo names.
+          PRIVATE_LEAK_PATTERNS: ${{ secrets.PRIVATE_LEAK_PATTERNS }}
+        run: |
+          private_patterns=$(printf '%s\n' "$PRIVATE_LEAK_PATTERNS" | sed 's/\r$//; /^[[:space:]]*$/d')
+          if [[ -z "$private_patterns" ]]; then
+            echo "::error::Configure PRIVATE_LEAK_PATTERNS before publishing."
+            exit 1
+          fi
+          patterns=$(mktemp)
+          trap 'rm -f "$patterns"' EXIT
+          printf '%s\n' 'host-[0-9a-f]{8}' "$private_patterns" > "$patterns"
+          status=0
+          git grep --cached -a -q -i -E -f "$patterns" -- || status=$?
+          case "$status" in
+            0) echo "::error::Private marker found in tracked files."; exit 1 ;;
+            1) exit 0 ;;
+            *) echo "::error::Leak scan failed."; exit "$status" ;;
+          esac
