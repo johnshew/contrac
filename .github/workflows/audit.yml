@@ -2,12 +2,14 @@ name: RustSec audit
 
 on:
   pull_request:
+    paths: ['Cargo.toml', 'Cargo.lock', '.github/workflows/audit.yml']
   push:
     branches: [main, master]
     tags: ['v*']
-  schedule:
-    - cron: '0 8 * * 1'
+    paths: ['Cargo.toml', 'Cargo.lock', '.github/workflows/audit.yml']
   workflow_dispatch:
+
+concurrency: { group: '${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}', cancel-in-progress: true }
 
 permissions:
   contents: read

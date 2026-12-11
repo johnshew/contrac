@@ -155,29 +155,29 @@ function Invoke-StoreAccessRequest(
         try {
             $response = $Client.SendAsync($request).GetAwaiter().GetResult()
         } catch [Net.Http.HttpRequestException] {
-            throw "Request transport failed at $endpoint. Check network, TLS and proxy configuration."
+            throw "Store $Kind request transport failed. Check network, TLS and proxy configuration."
         } catch [OperationCanceledException] {
-            throw "Request timed out or was cancelled at $endpoint."
+            throw "Store $Kind request timed out or was cancelled."
         }
         if (-not $response.IsSuccessStatusCode) {
             $status = [int]$response.StatusCode
-            throw "Request failed at $endpoint (HTTP $status). Redirects are not followed. Check certificate registration, directory and Partner Center application permissions; no response body is logged."
+            throw "Store $Kind request failed (HTTP $status). Redirects are not followed. Check certificate registration, directory and Partner Center application permissions; no response body is logged."
         }
         if ($Kind -eq 'Delete') { return }
         if ($null -eq $response.Content.Headers.ContentType -or
             $response.Content.Headers.ContentType.MediaType -ne 'application/json') {
-            throw "Expected JSON response at $endpoint."
+            throw "Expected JSON response for Store $Kind."
         }
         $body = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
         try {
             $json = ConvertFrom-Json -InputObject $body -ErrorAction Stop
         } catch [ArgumentException] {
-            throw "Invalid JSON response at $endpoint; response body suppressed."
+            throw "Invalid JSON response for Store $Kind; response body suppressed."
         } catch [InvalidOperationException] {
-            throw "Unsupported JSON response at $endpoint; response body suppressed."
+            throw "Unsupported JSON response for Store $Kind; response body suppressed."
         }
         if ($null -eq $json -or $json.GetType() -ne [System.Management.Automation.PSCustomObject]) {
-            throw "Expected a JSON object at $endpoint."
+            throw "Expected a JSON object for Store $Kind."
         }
         return $json
     } finally {

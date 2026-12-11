@@ -54,8 +54,8 @@ if ($Phase -eq 'Preflight') {
     Write-Host 'Signing prerequisites passed; no certificate import, package installation or publication performed.'
     return
 }
+if ($Version -notmatch '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0\z') { throw 'Invalid Store version.' }
 if ($Phase -eq 'Sign') {
-    if ($Version -notmatch '\A[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}\.0\z') { throw 'Invalid Store version.' }
     & pwsh -NoLogo -NoProfile -NonInteractive -File $PSCommandPath -Phase Preflight
     if ($LASTEXITCODE -ne 0) { throw 'Signing prerequisites failed; no assets downloaded or signing key imported.' }
     $directory = Join-Path $repoRoot "target/downloads/store-v$Version"
@@ -85,16 +85,18 @@ if ($Phase -eq 'Sign') {
 }
 
 if (-not $Architecture) { throw 'Test phase requires Architecture.' }
+if (-not $env:GITHUB_OUTPUT) { throw 'Test phase requires GITHUB_OUTPUT for the verified snapshot hash.' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $principal = [Security.Principal.WindowsPrincipal]::new($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Hosted package tests require administrator privileges before trust or installation; no elevation will be attempted.'
 }
 if (-not [Environment]::UserInteractive) { throw 'Hosted package smoke tests require an interactive desktop session.' }
-$evidenceFile = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'target/signed') -Filter signing.json -Recurse)
+$evidenceFile = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot "target/local-test/$Version") -Filter signing.json -Recurse -File)
 if ($evidenceFile.Count -ne 1) { throw 'Expected one signing evidence file.' }
 $directory = $evidenceFile[0].DirectoryName
 $evidence = Get-Content -LiteralPath $evidenceFile[0].FullName -Raw | ConvertFrom-Json
+if ($evidence.storeVersion -cne $Version) { throw 'Signing evidence Store version mismatch.' }
 $certificatePath = Join-Path $directory 'Contrac-local-test.cer'
 if ((Get-FileHash -LiteralPath $certificatePath).Hash -ne $evidence.certificateSha256) { throw 'Public certificate hash mismatch.' }
 $publicCertificate = [Security.Cryptography.X509Certificates.X509Certificate2]::new($certificatePath)
@@ -129,11 +131,24 @@ try {
     if ((Get-FileHash -LiteralPath $executable).Hash -ne (Get-FileHash -LiteralPath (Join-Path $originals.Directory "Contrac_$($evidence.storeVersion)_x64.exe")).Hash) {
         throw 'Installed EXE differs from the published EXE.'
     }
+    $smokeRoot = Join-Path $repoRoot "target/smoke/$Architecture"
     foreach ($attempt in 1..2) {
+        $previousDirectories = @(if (Test-Path -LiteralPath $smokeRoot) {
+            Get-ChildItem -LiteralPath $smokeRoot -Directory | ForEach-Object Name
+        })
         $versionArguments = @()
         if ([version]$evidence.storeVersion -ge [version]'1.8.3.0') { $versionArguments = @('-ExpectedReleaseVersion', $evidence.storeVersion) }
         & pwsh -NoProfile -NonInteractive -File (Join-Path $PSScriptRoot 'smoke.ps1') -Architecture $Architecture -ExecutablePath $executable -ApplicationUserModelId "$($installed.PackageFamilyName)!contrac.exe" @versionArguments
         if ($LASTEXITCODE -ne 0) { throw "Installed smoke check $attempt failed." }
+        $newDirectories = @(Get-ChildItem -LiteralPath $smokeRoot -Directory | Where-Object { $_.Name -notin $previousDirectories })
+        if ($newDirectories.Count -ne 1) { throw "Smoke check $attempt did not produce exactly one fresh evidence directory." }
+        $snapshot = Get-Item -LiteralPath (Join-Path $newDirectories[0].FullName 'window.png')
+        if ($snapshot -isnot [IO.FileInfo] -or $snapshot.Length -le 0) { throw "Smoke check $attempt produced no non-empty snapshot." }
+        $smokeEvidence = Get-Content -LiteralPath (Join-Path $newDirectories[0].FullName 'smoke.json') -Raw | ConvertFrom-Json
+        $snapshotHash = (Get-FileHash -LiteralPath $snapshot.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($snapshotHash -cnotmatch '\A[0-9a-f]{64}\z' -or $snapshotHash -ine $smokeEvidence.screenshotSha256) {
+            throw "Smoke check $attempt snapshot hash does not match its evidence."
+        }
     }
     [ordered]@{
         sourceCommit = $evidence.sourceCommit
@@ -152,3 +167,4 @@ try {
     if ($trusted) { Remove-Item -LiteralPath "Cert:\LocalMachine\TrustedPeople\$($trusted.Thumbprint)" -Force }
     $publicCertificate.Dispose()
 }
+"snapshot_hash=$snapshotHash" >> $env:GITHUB_OUTPUT

@@ -2,15 +2,19 @@ name: Windows
 
 on:
   pull_request:
+    paths-ignore: ['**/*.md', '.github/dependabot.yml', '.github/workflows/audit.yml', '.github/workflows/public-repo-leak-check.yml']
   push:
     branches: [main, master]
     tags: ['v*']
+    paths-ignore: ['**/*.md', '.github/dependabot.yml', '.github/workflows/audit.yml', '.github/workflows/public-repo-leak-check.yml']
   workflow_dispatch:
     inputs:
       package_version:
         description: 'Optional Store version override (four components, final component 0; defaults to manifest)'
         required: false
         type: string
+
+concurrency: { group: '${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}', cancel-in-progress: true }
 
 permissions:
   contents: read

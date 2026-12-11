@@ -1,6 +1,9 @@
 name: Public repository leak check
 
-on: [push, pull_request]
+on:
+  push:
+    branches: [main]
+  pull_request:
 
 permissions:
   contents: read
@@ -15,17 +18,21 @@ jobs:
       - name: Scan tracked files without printing matches
         shell: bash
         env:
+          IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           # Newline-separated EREs for private board URLs and repo names.
           PRIVATE_LEAK_PATTERNS: ${{ secrets.PRIVATE_LEAK_PATTERNS }}
         run: |
-          private_patterns=$(printf '%s\n' "$PRIVATE_LEAK_PATTERNS" | sed 's/\r$//; /^[[:space:]]*$/d')
-          if [[ -z "$private_patterns" ]]; then
-            echo "::error::Configure PRIVATE_LEAK_PATTERNS before publishing."
-            exit 1
-          fi
           patterns=$(mktemp)
           trap 'rm -f "$patterns"' EXIT
-          printf '%s\n' 'host-[0-9a-f]{8}' "$private_patterns" > "$patterns"
+          printf '%s\n' 'host-[0-9a-f]{8}' > "$patterns"
+          if [[ "$IS_FORK_PR" != "true" ]]; then
+            private_patterns=$(printf '%s\n' "$PRIVATE_LEAK_PATTERNS" | sed 's/\r$//; /^[[:space:]]*$/d')
+            if [[ -z "$private_patterns" ]]; then
+              echo "::error::Configure PRIVATE_LEAK_PATTERNS before publishing."
+              exit 1
+            fi
+            printf '%s\n' "$private_patterns" >> "$patterns"
+          fi
           status=0
           git grep --cached -a -q -i -E -f "$patterns" -- || status=$?
           case "$status" in
