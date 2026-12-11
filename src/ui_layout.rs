@@ -92,14 +92,22 @@ pub struct Layout {
     /// The "more actions" button, last in the row.
     pub more: Rect,
     pub chart: Rect,
-    /// The outage rows, or the messages when those are on show. Empty when
-    /// there is nothing to list.
-    pub panel: Rect,
+    pub incident_header: Rect,
+    pub incident_body: Rect,
+    pub incident_scrollbar: Rect,
+    pub visible_incidents: usize,
+    pub messages: Rect,
     /// A one-pixel line separating the status line from what is above it.
     pub hairline: Rect,
     pub status: Rect,
     /// The loss figure, at the right of the status line.
     pub loss: Rect,
+}
+
+#[derive(Clone, Copy)]
+pub enum PanelMode {
+    Incidents(usize),
+    Messages,
 }
 
 // Sizes in device-independent pixels (1/96 inch).
@@ -152,15 +160,10 @@ pub fn scale(dips: i32, dpi: u32) -> i32 {
     ((dips as i64 * dpi as i64 + 48) / 96) as i32
 }
 
-/// Lays the window out for a client area in physical pixels at `dpi`, with
-/// room for `panel_rows` rows under the chart (at most `MAX_PANEL_ROWS`).
-///
-/// The chart takes the height nothing else needs. A short window shows fewer
-/// rows, but at least one if any were asked for, then shrinks the chart down
-/// to nothing; below that the bottom runs off the client area rather than
-/// overlap. A narrow window narrows every item of the top row alike. No size
-/// is ever negative.
-pub fn layout(client_width: i32, client_height: i32, dpi: u32, panel_rows: usize) -> Layout {
+/// Lays out the chart and its selected panel in physical pixels. The chart
+/// takes spare height; the status line runs off a degenerate client rather
+/// than overlapping. Incident rows are only shown when they fit in full.
+pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) -> Layout {
     let dpi = if dpi == 0 { 96 } else { dpi };
     let s = |dips: i32| scale(dips, dpi);
     let margin = s(MARGIN_X);
@@ -173,20 +176,41 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, panel_rows: usize
 
     let below = s(GAP) + 1 + s(4) + s(STATUS_HEIGHT) + s(MARGIN_Y);
     let flexible = (client_height - y - below).max(0);
-    let wanted = panel_rows.min(MAX_PANEL_ROWS) as i32;
-    let rows = if wanted == 0 {
-        0
-    } else {
-        ((flexible - s(CHART_KEEP_HEIGHT) - s(GAP)) / s(ROW_HEIGHT).max(1))
-            .min(wanted)
-            .max(1)
+    let row_height = s(ROW_HEIGHT).max(1);
+    let (header_height, rows, messages_height, scroll_width, panel_gap) = match mode {
+        PanelMode::Incidents(retained) => {
+            let header = (2 * row_height).min(flexible);
+            let gap = s(GAP).min(flexible - header);
+            let room = flexible - header - gap;
+            let rows = if room >= row_height && width > 0 {
+                ((room - s(CHART_KEEP_HEIGHT)) / row_height).max(1) as usize
+            } else {
+                0
+            }
+            .min(retained)
+            .min(MAX_PANEL_ROWS);
+            let scrollbar = if rows > 0 && rows < retained {
+                s(SCROLLBAR_WIDTH).max(1).min(width - 1)
+            } else {
+                0
+            };
+            (header, rows, 0, scrollbar, gap)
+        }
+        PanelMode::Messages => {
+            let messages = (MAX_PANEL_ROWS as i32 * row_height).min(flexible);
+            (0, 0, messages, 0, s(GAP).min(flexible - messages))
+        }
     };
-    let panel_height = rows * s(ROW_HEIGHT);
-    let panel_gap = if rows > 0 { s(GAP) } else { 0 };
+    let body_height = rows as i32 * row_height;
+    let panel_height = header_height + body_height + messages_height;
     let chart = Rect::new(margin, y, width, flexible - panel_height - panel_gap);
     y += chart.height + panel_gap;
-    let panel = Rect::new(margin, y, width, panel_height);
-    y += panel_height + s(GAP);
+    let incident_header = Rect::new(margin, y, width, header_height);
+    y += header_height;
+    let incident_body = Rect::new(margin, y, width - scroll_width, body_height);
+    let incident_scrollbar = Rect::new(right - scroll_width, y, scroll_width, body_height);
+    let messages = Rect::new(margin, y, width, messages_height);
+    y += body_height + messages_height + s(GAP);
 
     let hairline = Rect::new(margin, y, width, 1);
     y += 1 + s(4);
@@ -200,7 +224,11 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, panel_rows: usize
         unit,
         more,
         chart,
-        panel,
+        incident_header,
+        incident_body,
+        incident_scrollbar,
+        visible_incidents: rows,
+        messages,
         hairline,
         status,
         loss,
@@ -455,7 +483,10 @@ mod tests {
             layout.unit,
             layout.more,
             layout.chart,
-            layout.panel,
+            layout.incident_header,
+            layout.incident_body,
+            layout.incident_scrollbar,
+            layout.messages,
             layout.hairline,
             layout.status,
             layout.loss,
@@ -538,16 +569,22 @@ mod tests {
     #[test]
     fn with_no_rows_the_chart_takes_everything_between_the_top_row_and_the_status_line() {
         // A 640 by 480 window has roughly this client area at 96 DPI.
-        let layout = layout(624, 441, 96, 0);
+        let layout = layout(624, 441, 96, PanelMode::Incidents(0));
         assert_tidy(&layout, 624, 441);
-        assert_eq!(layout.panel.height, 0);
+        assert_eq!(layout.incident_body.height, 0);
+        assert_eq!(layout.incident_scrollbar.width, 0);
+        assert_eq!(layout.incident_header.height, 36);
+        assert_eq!(
+            layout.incident_header.y - (layout.chart.y + layout.chart.height),
+            6
+        );
         assert_eq!(
             layout.chart,
             Rect {
                 x: 12,
                 y: 34,
                 width: 600,
-                height: 370
+                height: 328
             }
         );
         assert_eq!(layout.status.y + layout.status.height, 441 - 6);
@@ -560,7 +597,7 @@ mod tests {
     #[test]
     fn the_top_row_fits_both_groups_at_the_smallest_window() {
         // The smoke test's 640 by 480 window at 96 DPI.
-        let layout = layout(624, 441, 96, 0);
+        let layout = layout(624, 441, 96, PanelMode::Incidents(0));
         assert_tidy(&layout, 624, 441);
         // Nothing had to narrow.
         let widths: Vec<i32> = layout.scales.iter().map(|scale| scale.width).collect();
@@ -586,7 +623,7 @@ mod tests {
     #[test]
     fn a_narrow_top_row_narrows_every_item_alike() {
         // 640 by 480 pixels at 200%: 280 DIPs for a row that wants 396.
-        let layout = layout(608, 386, 192, 0);
+        let layout = layout(608, 386, 192, PanelMode::Incidents(0));
         assert_tidy(&layout, 608, 386);
         assert!(
             layout.ranges.iter().all(|range| range.width == 50),
@@ -734,30 +771,34 @@ mod tests {
 
     #[test]
     fn rows_take_their_height_from_the_chart_up_to_five() {
-        let none = layout(624, 441, 96, 0);
-        let two = layout(624, 441, 96, 2);
+        let none = layout(624, 441, 96, PanelMode::Incidents(0));
+        let two = layout(624, 441, 96, PanelMode::Incidents(2));
         assert_tidy(&two, 624, 441);
-        assert_eq!(two.panel.height, 2 * 18);
-        assert_eq!(none.chart.height - two.chart.height, 2 * 18 + 6);
-        let many = layout(624, 441, 96, 40);
+        assert_eq!(two.incident_body.height, 2 * 18);
+        assert_eq!(none.chart.height - two.chart.height, 2 * 18);
+        let five = layout(624, 441, 96, PanelMode::Incidents(5));
+        let many = layout(624, 441, 96, PanelMode::Incidents(6));
         assert_tidy(&many, 624, 441);
-        assert_eq!(many.panel.height, 5 * 18);
+        assert_eq!(many.incident_body.height, 5 * 18);
+        assert_eq!(five.chart, many.chart);
+        assert_eq!(five.incident_scrollbar.width, 0);
+        assert!(many.incident_scrollbar.width > 0);
         assert_eq!(many.status, none.status);
     }
 
     #[test]
     fn extra_height_goes_to_the_chart() {
-        let short = layout(800, 500, 96, 3);
-        let tall = layout(800, 900, 96, 3);
-        assert_eq!(tall.panel.height, short.panel.height);
+        let short = layout(800, 500, 96, PanelMode::Incidents(3));
+        let tall = layout(800, 900, 96, PanelMode::Incidents(3));
+        assert_eq!(tall.incident_body.height, short.incident_body.height);
         assert_eq!(tall.chart.height - short.chart.height, 400);
         assert_tidy(&tall, 800, 900);
     }
 
     #[test]
     fn sizes_scale_with_dpi() {
-        let normal = layout(640, 480, 96, 3);
-        let double = layout(1280, 960, 192, 3);
+        let normal = layout(640, 480, 96, PanelMode::Incidents(6));
+        let double = layout(1280, 960, 192, PanelMode::Incidents(6));
         for (a, b) in all(&normal).iter().zip(all(&double).iter()) {
             // The hairline stays one pixel, which shifts what is below it by one.
             assert!(
@@ -769,6 +810,14 @@ mod tests {
         }
         assert_eq!(double.hairline.height, 1);
         assert_eq!(double.chart.width, normal.chart.width * 2);
+        assert_eq!(
+            double.incident_header.height,
+            normal.incident_header.height * 2
+        );
+        assert_eq!(
+            double.incident_scrollbar.width,
+            normal.incident_scrollbar.width * 2
+        );
         let (panel, panel_double) = (
             settings_layout(640, 480, 96, 4),
             settings_layout(1280, 960, 192, 4),
@@ -783,28 +832,49 @@ mod tests {
         assert_eq!(scale(8, 96), 8);
         assert_eq!(scale(8, 120), 10);
         assert_eq!(scale(8, 144), 12);
-        assert_eq!(layout(640, 480, 0, 3), normal);
+        assert_eq!(layout(640, 480, 0, PanelMode::Incidents(6)), normal);
     }
 
     #[test]
     fn a_short_window_gives_up_rows_before_chart_height() {
-        let layout = layout(624, 250, 96, 5);
+        let layout = layout(624, 250, 96, PanelMode::Incidents(5));
         assert_tidy(&layout, 624, 250);
-        assert!(
-            layout.panel.height >= 18 && layout.panel.height < 5 * 18,
-            "{:?}",
-            layout.panel
-        );
-        assert!(layout.chart.height >= 120);
+        assert_eq!(layout.incident_body.height, 18);
+        assert_eq!(layout.chart.height, 119);
     }
 
     #[test]
     fn a_640_by_480_pixel_window_at_200_percent_still_fits() {
         // About 304 by 193 DIPs of client area.
-        let layout = layout(608, 386, 192, 5);
+        let layout = layout(608, 386, 192, PanelMode::Incidents(5));
         assert_tidy(&layout, 608, 386);
-        assert_eq!(layout.panel.height, 36);
-        assert!(layout.chart.height > 150, "{:?}", layout.chart);
+        assert_eq!(layout.incident_body.height, 36);
+        assert_eq!(layout.chart.height, 125);
+        assert!(layout.chart.height >= 100);
+    }
+
+    #[test]
+    fn messages_keep_exactly_five_rows_even_in_short_windows() {
+        for (width, height, dpi) in [
+            (624, 441, 96),
+            (624, 250, 96),
+            (608, 386, 192),
+            (624, 250, 120),
+        ] {
+            let layout = layout(width, height, dpi, PanelMode::Messages);
+            assert_tidy(&layout, width, height);
+            assert_eq!(layout.messages.height, 5 * scale(ROW_HEIGHT, dpi));
+            assert_eq!(
+                layout.messages.y - (layout.chart.y + layout.chart.height),
+                scale(GAP, dpi)
+            );
+            assert_eq!(layout.incident_header.height, 0);
+            assert_eq!(layout.incident_body.height, 0);
+            assert_eq!(layout.incident_scrollbar.width, 0);
+        }
+        let clipped = layout(624, 100, 96, PanelMode::Messages);
+        assert_eq!(clipped.messages.height, 29);
+        assert_eq!(clipped.chart.height, 0);
     }
 
     #[test]
@@ -818,10 +888,14 @@ mod tests {
             (640, 60, 96),
         ] {
             for rows in &[0usize, 1, 9] {
-                let layout = layout(width, height, dpi, *rows);
-                let mut rects = all(&layout);
-                rects.extend(all_settings(&settings_layout(width, height, dpi, *rows)));
-                for rect in rects {
+                for mode in [PanelMode::Incidents(*rows), PanelMode::Messages] {
+                    let rects = all(&layout(width, height, dpi, mode));
+                    for (index, rect) in rects.iter().enumerate() {
+                        assert!(rect.width >= 0 && rect.height >= 0);
+                        assert!(rects[index + 1..].iter().all(|other| !overlap(rect, other)));
+                    }
+                }
+                for rect in all_settings(&settings_layout(width, height, dpi, *rows)) {
                     assert!(
                         rect.width >= 0 && rect.height >= 0,
                         "{:?} at {}x{}",
@@ -831,6 +905,11 @@ mod tests {
                     );
                 }
             }
+            let clipped = layout(624, 90, 96, PanelMode::Incidents(9));
+            assert_tidy(&clipped, 624, 90);
+            assert_eq!(clipped.incident_header.height, 19);
+            assert_eq!(clipped.visible_incidents, 0);
+            assert_eq!(clipped.incident_scrollbar.width, 0);
         }
     }
 }

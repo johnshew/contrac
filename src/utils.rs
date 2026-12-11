@@ -29,25 +29,43 @@ pub fn is_packaged() -> bool {
     status == ERROR_INSUFFICIENT_BUFFER && length > 0
 }
 
-/// The first line of the on-screen log: the Store release when the program
-/// runs from its package, the crate version otherwise.
-pub fn startup_message() -> String {
-    let unavailable = |status: WIN32_ERROR| {
-        format!(
-            "Starting Contrac (release unavailable: Windows error {})",
-            status.0
-        )
-    };
+pub enum ReleaseVersion {
+    Packaged(String),
+    Unpackaged(&'static str),
+    Unavailable(String),
+}
+
+impl ReleaseVersion {
+    pub fn startup_message(&self) -> String {
+        match self {
+            Self::Packaged(version) => format!("Starting Contrac release {version}"),
+            Self::Unpackaged(version) => format!("Starting Contrac {version} (unpackaged)"),
+            Self::Unavailable(reason) => {
+                format!("Starting Contrac (release unavailable: {reason})")
+            }
+        }
+    }
+
+    pub fn header_version(&self) -> String {
+        match self {
+            Self::Packaged(version) => version.clone(),
+            Self::Unpackaged(version) => version.to_string(),
+            Self::Unavailable(reason) => format!("unavailable: {reason}"),
+        }
+    }
+}
+
+/// Resolves the release once for the startup message and incident header.
+pub fn release_version() -> ReleaseVersion {
+    let unavailable =
+        |status: WIN32_ERROR| ReleaseVersion::Unavailable(format!("Windows error {}", status.0));
 
     let mut length = 0;
     // SAFETY: `length` is a live u32; with no buffer and a length of 0 the
     // call only writes the length it needs.
     let status = unsafe { GetCurrentPackageFullName(&mut length, None) };
     if status == APPMODEL_ERROR_NO_PACKAGE {
-        return format!(
-            "Starting Contrac {} (unpackaged)",
-            env!("CARGO_PKG_VERSION")
-        );
+        return ReleaseVersion::Unpackaged(env!("CARGO_PKG_VERSION"));
     }
     if status != ERROR_INSUFFICIENT_BUFFER || length == 0 {
         return unavailable(status);
@@ -60,15 +78,19 @@ pub fn startup_message() -> String {
     if status != ERROR_SUCCESS {
         return unavailable(status);
     }
-    release_message(&String::from_utf16_lossy(&name))
+    package_version(&String::from_utf16_lossy(&name))
 }
 
-/// The startup line for a package full name, which is
-/// `name_version_architecture_resource_publisher`.
-fn release_message(package_full_name: &str) -> String {
+/// The package full name is `name_version_architecture_resource_publisher`.
+fn package_version(package_full_name: &str) -> ReleaseVersion {
     match package_full_name.split('_').nth(1) {
-        Some(version) if !version.is_empty() => format!("Starting Contrac release {}", version),
-        _ => "Starting Contrac (release unavailable: invalid package identity)".to_string(),
+        Some(version)
+            if version.split('.').count() == 4
+                && version.split('.').all(|part| part.parse::<u16>().is_ok()) =>
+        {
+            ReleaseVersion::Packaged(version.to_string())
+        }
+        _ => ReleaseVersion::Unavailable("invalid package identity".to_string()),
     }
 }
 
@@ -214,15 +236,33 @@ mod tests {
 
     #[test]
     fn the_startup_line_names_the_release_from_the_package_identity() {
+        let packaged = package_version("Vivitap.Contrac_2.0.0.0_x64__abcdefghjkmnp\0");
         assert_eq!(
-            release_message("Vivitap.Contrac_2.0.0.0_x64__abcdefghjkmnp\0"),
+            packaged.startup_message(),
             "Starting Contrac release 2.0.0.0"
         );
+        assert_eq!(packaged.header_version(), "2.0.0.0");
         let invalid = "Starting Contrac (release unavailable: invalid package identity)";
-        assert_eq!(release_message("nothing to split"), invalid);
-        assert_eq!(release_message("name__x64"), invalid);
-        // Outside a package the crate version is the release.
-        assert!(startup_message().starts_with("Starting Contrac "));
+        assert_eq!(
+            package_version("nothing to split").startup_message(),
+            invalid
+        );
+        assert_eq!(package_version("name__x64").startup_message(), invalid);
+        assert_eq!(
+            package_version("name_2.0.0_x64").header_version(),
+            "unavailable: invalid package identity"
+        );
+        let unpackaged = ReleaseVersion::Unpackaged("2.0.0");
+        assert_eq!(
+            unpackaged.startup_message(),
+            "Starting Contrac 2.0.0 (unpackaged)"
+        );
+        assert_eq!(unpackaged.header_version(), "2.0.0");
+        assert!(
+            release_version()
+                .startup_message()
+                .starts_with("Starting Contrac ")
+        );
     }
 
     #[test]
