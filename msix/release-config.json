@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "storeVersion": "2.0.0.0",
+  "storeVersion": "2.1.0.0",
   "architecture": "x64",
   "packageFormat": "msixbundle",
-  "rustVersion": "1.98.1",
+  "rustVersion": "1.100.1",
   "storeCliVersion": "0.4.2",
   "storeCliInformationalVersion": "0.4.2.2+9731b77e47",
   "locale": "en-us",
-  "releaseNotes": "A new, simpler window with a clearer chart, a day of history, settings for the addresses checked and the log folder, a new tray icon that shows when you are offline, and lower memory use.",
+  "releaseNotes": "Added Start with Windows and Start in system tray options, single-instance window activation, remembered time range and window position/size across monitors, Reset settings, and a scrollable probe address list.",
   "privacyUrl": "https://vivitap.com/privacy.html"
 }

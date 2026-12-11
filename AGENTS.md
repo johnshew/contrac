@@ -5,6 +5,8 @@ description: Repository-specific guidance for maintaining and releasing Contrac
 
 ## Start here
 
+If `.local/AGENTS.md` exists in this checkout, read it before anything else; it holds local, machine-specific guidance and is never committed.
+
 Read the smallest set of files that controls the work before editing:
 
 | When working on | Read first |
