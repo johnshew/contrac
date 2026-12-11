@@ -16,7 +16,8 @@ a log of every outage that you can show your provider.
 - Lists up to 500 completed incidents from this run below the chart, oldest to
   newest, regardless of the selected chart range. The list follows the latest
   incident until you scroll up; scroll back to the bottom to resume following.
-  Its header shows when this run started and which Contrac version is running.
+  Its first two scrollable rows show when this run started and which Contrac
+  version is running.
 - Sits in the tray using very little memory, and follows your Windows light or
   dark setting.
 - Remembers your chosen time range and window position/size across monitors,
