@@ -26,6 +26,9 @@ pub struct Theme {
     pub pressed: u32,
     /// The text of a button that cannot be used: plainly dimmer than `muted`.
     pub disabled: u32,
+    pub pill_idle: u32,
+    pub pill_hover: u32,
+    pub pill_drag: u32,
     pub chart: &'static Palette,
 }
 
@@ -41,6 +44,9 @@ impl Theme {
         hover: 0xF0F0F0,
         pressed: 0xE8E8E8,
         disabled: 0xA8A8A8,
+        pill_idle: 0xC4C4C4,
+        pill_hover: 0xA0A0A0,
+        pill_drag: 0x7D7D7D,
         chart: &Palette::LIGHT,
     };
 
@@ -55,6 +61,9 @@ impl Theme {
         hover: 0x2D2D2D,
         pressed: 0x383838,
         disabled: 0x5E5E5E,
+        pill_idle: 0x575757,
+        pill_hover: 0x777777,
+        pill_drag: 0x969696,
         chart: &Palette::DARK,
     };
 
