@@ -414,7 +414,7 @@ struct IncidentPage {
 
 impl IncidentPage {
     fn bottom(self) -> usize {
-        self.total_rows - self.visible
+        self.total_rows.saturating_sub(self.visible)
     }
 }
 
@@ -453,9 +453,13 @@ impl IncidentPosition {
         visible: usize,
         grew: bool,
     ) -> IncidentPage {
-        let visible = visible.min(total_rows);
-        let bottom = total_rows - visible;
-        let top = match self {
+        let mut page = IncidentPage {
+            total_rows,
+            visible,
+            top: 0,
+        };
+        let bottom = page.bottom();
+        page.top = match self {
             Self::FollowLatest => bottom,
             Self::Inspecting(anchor) => {
                 let row = match *anchor {
@@ -471,11 +475,7 @@ impl IncidentPosition {
                 top
             }
         };
-        IncidentPage {
-            total_rows,
-            visible,
-            top,
-        }
+        page
     }
 
     fn select(&mut self, first: u64, page: IncidentPage, top: usize) {
@@ -526,7 +526,7 @@ fn format_incident_rows(
     window_start: DateTime<Local>,
     window_end: DateTime<Local>,
 ) -> Vec<IncidentRow> {
-    (page.top..page.top + page.visible)
+    (page.top..page.total_rows.min(page.top + page.visible))
         .map(|row| {
             if let Some(line) = startup.get(row) {
                 IncidentRow::Startup(line.clone())
@@ -1256,17 +1256,11 @@ impl Shell {
         width: i32,
         height: i32,
     ) -> Option<(u32, bool, ui_layout::Layout)> {
-        let (dpi, messages, total_rows) = self.with_state(|state| {
-            (
-                state.dpi,
-                state.messages_shown,
-                state.engine.outages().len() + INCIDENT_STARTUP_ROWS,
-            )
-        })?;
+        let (dpi, messages) = self.with_state(|state| (state.dpi, state.messages_shown))?;
         let mode = if messages {
             PanelMode::Messages
         } else {
-            PanelMode::Incidents(total_rows)
+            PanelMode::Incidents
         };
         Some((dpi, messages, ui_layout::layout(width, height, dpi, mode)))
     }
@@ -1357,7 +1351,7 @@ impl Shell {
         for control in controls.chart_view() {
             show(control, !settings);
         }
-        let incident_visible = incidents && layout.visible_incident_rows > 0;
+        let incident_visible = incidents && layout.incident_capacity > 0;
         self.update_incidents(Local::now(), layout, resized);
         show(controls.outages, incident_visible);
         show(controls.incident_scrollbar, incident_visible);
@@ -2302,7 +2296,7 @@ impl Shell {
     }
 
     fn update_incidents(&self, now: DateTime<Local>, layout: ui_layout::Layout, resized: bool) {
-        let visible = layout.visible_incident_rows;
+        let visible = layout.incident_capacity;
         if visible == 0 || self.settings_shown.get() || self.hidden.get() {
             self.leave_incidents();
             return;
@@ -2335,7 +2329,7 @@ impl Shell {
                 cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
                 fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                 nMin: 0,
-                nMax: page.total_rows as i32 - 1,
+                nMax: page.total_rows.saturating_sub(1) as i32,
                 nPage: page.visible as u32,
                 nPos: page.top as i32,
                 ..Default::default()
@@ -3000,7 +2994,7 @@ impl Shell {
         let mode = if self.with_state(|state| state.messages_shown) == Some(true) {
             PanelMode::Messages
         } else {
-            PanelMode::Incidents(INCIDENT_STARTUP_ROWS)
+            PanelMode::Incidents
         };
         let mut height = ui_layout::chart_min_client_height(dpi, mode);
         if self.settings_shown.get() {
@@ -4084,10 +4078,37 @@ mod tests {
                     now - Duration::minutes(1),
                     now,
                 );
-                assert_eq!(page.visible, total.min(slots));
+                assert_eq!(page.visible, slots);
                 assert_eq!(
                     replace_incident_rows(&mut Vec::new(), rows),
                     Some(all[total.saturating_sub(slots)..].join("\r\n"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_five_slot_viewport_only_scrolls_after_the_fifth_row() {
+        let mut inspecting = IncidentPosition::FollowLatest;
+        let short = inspecting.reconcile(0, 2, 1, false);
+        inspecting.select(0, short, 0);
+
+        for mut position in [IncidentPosition::FollowLatest, inspecting] {
+            let following = position == IncidentPosition::FollowLatest;
+            let viewport = IncidentViewport::default();
+            for total in 2..=6 {
+                assert!(!viewport.grew(5));
+                let page = position.reconcile(0, total, 5, viewport.grew(5));
+                assert_eq!(page.visible, 5);
+                assert_eq!(page.bottom(), usize::from(total == 6));
+                assert_eq!(page.top, usize::from(following && total == 6));
+                assert!(viewport.needs_sync(page));
+                assert_eq!(viewport.input_page(), (total == 6).then_some(page));
+            }
+            if !following {
+                assert_eq!(
+                    position,
+                    IncidentPosition::Inspecting(ScrollAnchor::Header(0))
                 );
             }
         }

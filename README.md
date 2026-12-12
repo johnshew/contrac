@@ -17,7 +17,8 @@ a log of every outage that you can show your provider.
   newest, regardless of the selected chart range. The list follows the latest
   incident until you scroll up; scroll back to the bottom to resume following.
   Its first two scrollable rows show when this run started and which Contrac
-  version is running.
+  version is running. The pane fits up to five rows depending on window height
+  and does not change size as incidents arrive.
 - Sits in the tray using very little memory, and follows your Windows light or
   dark setting.
 - Remembers your chosen time range and window position/size across monitors,
