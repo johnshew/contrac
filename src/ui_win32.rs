@@ -490,6 +490,10 @@ fn incident_start_line(date: &str, time: &str) -> String {
     format!("Started on {date} {time}")
 }
 
+fn incident_rows_top(top: i32, bottom: i32, row_count: usize, row_height: i32) -> i32 {
+    (bottom - row_count as i32 * row_height).max(top)
+}
+
 impl IncidentPosition {
     fn reconcile(
         &mut self,
@@ -1743,8 +1747,9 @@ impl Shell {
                     .max()
                     .unwrap_or(0);
                 let column = rect.left + widest + s(ROW_COLUMN_GAP_DIPS);
+                let rows_top = incident_rows_top(rect.top, rect.bottom, rows.len(), row_height);
                 for (index, row) in rows.iter().enumerate() {
-                    let top = rect.top + index as i32 * row_height;
+                    let top = rows_top + index as i32 * row_height;
                     if top + row_height > rect.bottom {
                         break;
                     }
@@ -4161,6 +4166,15 @@ pub fn run(engine: Engine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incident_rows_use_the_bottom_slots_when_the_pane_is_partly_filled() {
+        assert_eq!(incident_rows_top(10, 100, 2, 18), 64);
+        assert_eq!(incident_rows_top(10, 100, 5, 18), 10);
+        assert_eq!(incident_rows_top(10, 100, 6, 18), 10);
+        assert_eq!(incident_rows_top(10, 10, 2, 18), 10);
+        assert_eq!(incident_rows_top(10, 9, 2, 18), 10);
+    }
 
     #[test]
     fn incident_start_copy_uses_the_localized_date_and_time() {
