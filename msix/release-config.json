@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "storeVersion": "2.1.0.0",
+  "storeVersion": "2.2.0.0",
   "architecture": "x64",
   "packageFormat": "msixbundle",
   "rustVersion": "1.100.1",
   "storeCliVersion": "0.4.2",
   "storeCliInformationalVersion": "0.4.2.2+9731b77e47",
   "locale": "en-us",
-  "releaseNotes": "Added Start with Windows and Start in system tray options, single-instance window activation, remembered time range and window position/size across monitors, Reset settings, and a scrollable probe address list.",
+  "releaseNotes": "Unified bottom-aligned scrollable incident log with startup time and version, custom theme-aware pill scrollbar, keyboard Tab and arrow/PageUp/PageDown/Home/End scrolling, enforced minimum window height so the chart stays visible, and standalone portable executable downloads.",
   "privacyUrl": "https://vivitap.com/privacy.html"
 }
