@@ -44,7 +44,7 @@ Read the smallest set of files that controls the work before editing:
 * Preserve the embedded manifest, icon, static CRT behavior, and reviewed system DLL allowlist (`msix/package.ps1`). Any new DLL import requires a deployment review.
 * Maintain existing behavior for registry settings, tray operation, ping cadence, the outage rule, and the defaults (four probe addresses, logs in Documents) unless requested otherwise. The log file formats are a user-facing contract.
 * Never hand-edit `target/`, treat generated MSIX/checksum/screenshot/evidence outputs as source, or commit credentials, PFX files, tokens, or machine-specific paths.
-* Preserve unrelated working-tree changes. Reversible commits and pushes to non-`main` feature branches and opening unmerged pull requests are allowed after review; changing `main` (by merge or direct push), publishing, signing, installing, or submitting a release require direct developer confirmation in the active session.
+* Preserve unrelated working-tree changes. Reversible commits and pushes to non-`main` feature branches and opening unmerged pull requests are allowed after review; changing `main` (by merge or direct push) requires explicit maintainer approval after review and green CI, while publishing, signing, installing, or submitting a release require direct developer confirmation in the active session.
 
 ## Validation
 
