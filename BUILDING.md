@@ -66,7 +66,7 @@ powershell -MTA -NoProfile -File .\msix\smoke.ps1 -Architecture x64 -HiddenDeskt
 ```
 
 `msix/smoke.ps1` verifies non-activating launch, expected controls, the incident
-log's startup rows and scrollbar, the Messages toggle, settings panel round-trip,
+log's startup rows and tab stop, the Messages toggle, settings panel round-trip,
 non-blank chart capture, clean `WM_CLOSE` exit, and that saved user settings in
 `HKCU\SOFTWARE\Vivitap\Contrac` are left unchanged.
 

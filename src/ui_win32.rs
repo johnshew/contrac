@@ -58,26 +58,28 @@ use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetActiveWindow, GetFocus, IsWindowEnabled, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_LEFT,
+    EnableWindow, GetActiveWindow, GetCapture, GetFocus, IsWindowEnabled, ReleaseCapture,
+    SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
+    VK_END, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     DefSubclassProc, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
-    SIGDN_FILESYSPATH, SetWindowSubclass, ShellExecuteW,
+    RemoveWindowSubclass, SIGDN_FILESYSPATH, SetWindowSubclass, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, w};
 use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
-use crate::chart_d2d::{ChartFrame, ChartRenderer};
+use crate::chart_d2d::{ChartFrame, ChartRenderer, PillRenderer};
 use crate::chart_model::{self, Bar, OutageSpan, SCALE_LABELS, SCALE_TOPS, TIME_RANGES, TimeText};
 use crate::engine::{self, Engine, MAX_PROBES, Outage, SampleEvents};
 use crate::settings;
 use crate::startup::{self, StartupState};
 use crate::tray::{self, MenuCommand, Tray, TrayEvent};
 use crate::ui_layout::{
-    self, MAX_ADDRESS_ROWS, MAX_RULES, PanelMode, RANGE_COUNT, ROW_HEIGHT, Rect, SCALE_COUNT,
+    self, IncidentPill, MAX_ADDRESS_ROWS, MAX_RULES, PanelMode, RANGE_COUNT, ROW_HEIGHT, Rect,
+    SCALE_COUNT,
 };
 use crate::ui_locale::LocaleTimes;
 use crate::ui_theme::{self, Theme};
@@ -226,7 +228,6 @@ struct Controls {
     unit: HWND,
     chart: HWND,
     outages: HWND,
-    incident_scrollbar: HWND,
     log: HWND,
     // The settings panel.
     back: HWND,
@@ -416,18 +417,32 @@ impl IncidentPage {
     fn bottom(self) -> usize {
         self.total_rows.saturating_sub(self.visible)
     }
+
+    fn pill(self, pane: Rect, dpi: u32) -> Option<IncidentPill> {
+        ui_layout::incident_pill(pane, dpi, self.total_rows, self.visible, self.top)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PillDrag {
+    grab: i32,
+    last_y: i32,
 }
 
 #[derive(Default)]
 struct IncidentViewport {
     visual_page: Cell<Option<IncidentPage>>,
     wheel: Cell<i32>,
+    hover: Cell<bool>,
+    drag: Cell<Option<PillDrag>>,
 }
 
 impl IncidentViewport {
     fn leave(&self) {
         self.visual_page.set(None);
         self.wheel.set(0);
+        self.hover.set(false);
+        self.drag.set(None);
     }
 
     fn input_page(&self) -> Option<IncidentPage> {
@@ -443,6 +458,36 @@ impl IncidentViewport {
     fn needs_sync(&self, page: IncidentPage) -> bool {
         self.visual_page.replace(Some(page)) != Some(page)
     }
+}
+
+fn incident_key_target(page: IncidentPage, key: VIRTUAL_KEY) -> Option<usize> {
+    Some(match key {
+        VK_UP => page.top.saturating_sub(1),
+        VK_DOWN => (page.top + 1).min(page.bottom()),
+        VK_PRIOR => page.top.saturating_sub(page.visible),
+        VK_NEXT => (page.top + page.visible).min(page.bottom()),
+        VK_HOME => 0,
+        VK_END => page.bottom(),
+        _ => return None,
+    })
+}
+
+fn incident_dialog_code(keydown: Option<WPARAM>) -> LRESULT {
+    let wants_key = keydown.is_some_and(|key| {
+        matches!(
+            VIRTUAL_KEY(key.0 as u16),
+            VK_UP | VK_DOWN | VK_PRIOR | VK_NEXT | VK_HOME | VK_END
+        )
+    });
+    LRESULT((DLGC_WANTARROWS | if wants_key { DLGC_WANTMESSAGE } else { 0 }) as isize)
+}
+
+fn incident_focus_redirect(pane: HWND, active: HWND, remembered: HWND) -> (bool, bool) {
+    (active == pane, active == pane || remembered == pane)
+}
+
+fn incident_start_line(date: &str, time: &str) -> String {
+    format!("Started on {date} {time}")
 }
 
 impl IncidentPosition {
@@ -610,6 +655,8 @@ struct Shell {
     settings_shown: Cell<bool>,
     chart_layout: Cell<Option<ui_layout::Layout>>,
     incident_viewport: IncidentViewport,
+    pill_renderer: RefCell<PillRenderer>,
+    pill_render_failed: Cell<bool>,
     /// The settings panel's one-pixel lines, drawn by the main window.
     rules: Cell<[Rect; MAX_RULES]>,
     /// The outline of the field for a new address, drawn by the main window.
@@ -683,6 +730,15 @@ fn set_text(hwnd: HWND, text: &str) {
     // SAFETY: `text` is a NUL-terminated UTF-16 buffer alive for the call.
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(text.as_ptr()));
+    }
+}
+
+fn paint_focus(dc: HDC, rect: &RECT) {
+    // SAFETY: The caller supplies a valid paint DC and a live rectangle.
+    unsafe {
+        SetTextColor(dc, COLORREF(0));
+        SetBkColor(dc, COLORREF(0x00FF_FFFF));
+        let _ = DrawFocusRect(dc, rect);
     }
 }
 
@@ -895,8 +951,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         visible | WS_GROUP.0,
         0,
     )?;
-    let outages = label("", 0)?;
-    let incident_scrollbar = create_child(main, instance, w!("SCROLLBAR"), "", SBS_VERT as u32, 0)?;
+    let outages = label("", SS_NOTIFY | WS_TABSTOP.0)?;
     // No WS_TABSTOP: it is reference text, reachable with the mouse to copy from.
     let log = create_child(
         main,
@@ -1008,7 +1063,6 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         unit,
         chart,
         outages,
-        incident_scrollbar,
         log,
         back,
         title,
@@ -1051,6 +1105,35 @@ fn tool_info(main: HWND, control: HWND, text: *mut u16) -> TTTOOLINFOW {
 }
 
 const BUTTON_SUBCLASS_ID: usize = 1;
+const INCIDENT_SUBCLASS_ID: usize = 1;
+
+unsafe extern "system" fn incident_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    _data: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        // SAFETY: Removing this callback from its own live subclass chain.
+        let _ = unsafe { RemoveWindowSubclass(hwnd, Some(incident_proc), id) };
+    } else {
+        match catch_unwind(AssertUnwindSafe(|| {
+            shell().and_then(|shell| shell.on_incident_message(hwnd, msg, wparam, lparam))
+        })) {
+            Ok(Some(result)) => return result,
+            Ok(None) => {}
+            Err(_) => {
+                if let Some(shell) = shell() {
+                    shell.report_panic();
+                }
+            }
+        }
+    }
+    // SAFETY: Called inside the subclass chain for these message parameters.
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
 
 /// Tells the shell when the pointer comes over a button and when it leaves,
 /// which the button itself only shows when Windows draws it.
@@ -1272,12 +1355,20 @@ impl Shell {
         };
         let settings = self.settings_shown.get();
         let incidents = !settings && !messages;
+        let incident_visible = incidents && layout.incident_capacity > 0;
         self.chart_layout.set(Some(layout));
         self.hairline.set(layout.hairline);
         let controls = &self.controls;
-        if !incidents {
+        if !incident_visible {
+            let fallback = if settings {
+                controls.back
+            } else {
+                controls.more
+            };
+            show(fallback, true);
+            self.move_focus_off_incidents(fallback);
+            self.leave_incidents();
             show(controls.outages, false);
-            show(controls.incident_scrollbar, false);
         }
         if settings || !messages {
             show(controls.log, false);
@@ -1292,7 +1383,6 @@ impl Shell {
         place(controls.more, &layout.more);
         place(controls.chart, &layout.chart);
         place(controls.outages, &layout.incident_body);
-        place(controls.incident_scrollbar, &layout.incident_scrollbar);
         place(controls.log, &layout.messages);
         place(controls.status, &layout.status);
         place(controls.loss, &layout.loss);
@@ -1351,10 +1441,8 @@ impl Shell {
         for control in controls.chart_view() {
             show(control, !settings);
         }
-        let incident_visible = incidents && layout.incident_capacity > 0;
         self.update_incidents(Local::now(), layout, resized);
         show(controls.outages, incident_visible);
-        show(controls.incident_scrollbar, incident_visible);
         show(controls.log, !settings && messages);
         let always = [
             controls.back,
@@ -1519,6 +1607,7 @@ impl Shell {
             }
         });
         self.apply_fonts(Fonts::create(self.controls.main, dpi));
+        self.pill_renderer.borrow().set_dpi(dpi as f32);
         old_fonts.delete();
         if let Some(mut rect) = suggested {
             if let Some(least) = self.min_window_height(dpi) {
@@ -1627,6 +1716,17 @@ impl Shell {
             } else if hwnd == controls.loss {
                 draw_text(dc, &get_text(hwnd), rect, theme.muted, DT_RIGHT);
             } else if hwnd == controls.outages {
+                let pane = Rect {
+                    x: rect.left,
+                    y: rect.top,
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                };
+                let pill = self
+                    .incident_viewport
+                    .input_page()
+                    .and_then(|page| page.pill(pane, dpi));
+                let text_right = pill.map_or(rect.right, |pill| pill.gutter.x);
                 let rows = self
                     .with_state(|state| state.rows.clone())
                     .unwrap_or_default();
@@ -1651,7 +1751,7 @@ impl Shell {
                     let line = RECT {
                         left: rect.left,
                         top,
-                        right: rect.right,
+                        right: text_right,
                         bottom: top + row_height,
                     };
                     match row {
@@ -1671,18 +1771,30 @@ impl Shell {
                                 (theme.muted, theme.muted)
                             };
                             draw_text(dc, when, line, time_colour, DT_LEFT);
-                            draw_text(
-                                dc,
-                                duration,
-                                RECT {
-                                    left: column,
-                                    ..line
-                                },
-                                duration_colour,
-                                DT_LEFT,
-                            );
+                            if column < text_right {
+                                draw_text(
+                                    dc,
+                                    duration,
+                                    RECT {
+                                        left: column,
+                                        ..line
+                                    },
+                                    duration_colour,
+                                    DT_LEFT,
+                                );
+                            }
                         }
                     }
+                }
+                if let Some(pill) = pill {
+                    self.draw_incident_pill(dc, pill, dpi, theme);
+                }
+                if GetFocus() == hwnd
+                    && SendMessageW(controls.main, WM_QUERYUISTATE, None, None).0
+                        & UISF_HIDEFOCUS as isize
+                        == 0
+                {
+                    paint_focus(dc, &rect);
                 }
             } else if hwnd == controls.folder {
                 // A long path keeps its drive and its last folder.
@@ -1851,14 +1963,30 @@ impl Shell {
     /// the keyboard is in use.
     fn draw_focus(&self, item: &DRAWITEMSTRUCT) {
         if item.itemState.0 & ODS_FOCUS.0 != 0 && item.itemState.0 & ODS_NOFOCUSRECT.0 == 0 {
-            // It is drawn by XOR; these two colours make that come out as
-            // dots that contrast with any background.
-            // SAFETY: `item.hDC` is a valid HDC from `WM_DRAWITEM` and `item.rcItem` is live.
-            unsafe {
-                SetTextColor(item.hDC, COLORREF(0));
-                SetBkColor(item.hDC, COLORREF(0x00FF_FFFF));
-                let _ = DrawFocusRect(item.hDC, &item.rcItem);
-            }
+            paint_focus(item.hDC, &item.rcItem);
+        }
+    }
+
+    fn draw_incident_pill(&self, dc: HDC, pill: IncidentPill, dpi: u32, theme: &Theme) {
+        let foreground = if self.incident_viewport.drag.get().is_some() {
+            theme.pill_drag
+        } else if self.incident_viewport.hover.get() {
+            theme.pill_hover
+        } else {
+            theme.pill_idle
+        };
+        let result =
+            self.pill_renderer
+                .borrow_mut()
+                .render(dc, pill, dpi as f32, theme.window, foreground);
+        let already_reported = self.pill_render_failed.replace(result.is_err());
+        if let Err(error) = result
+            && !already_reported
+        {
+            self.app_log_write(
+                &format!("Could not draw the incident scrollbar: {error}"),
+                false,
+            );
         }
     }
 
@@ -2293,6 +2421,165 @@ impl Shell {
 
     fn leave_incidents(&self) {
         self.incident_viewport.leave();
+        self.release_incident_capture();
+    }
+
+    fn release_incident_capture(&self) {
+        // SAFETY: Capture is queried and released on our UI thread.
+        unsafe {
+            if GetCapture() == self.controls.outages
+                && let Err(error) = ReleaseCapture()
+            {
+                self.app_log_write(
+                    &format!("Could not release incident scrollbar capture: {error}"),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn move_focus_off_incidents(&self, fallback: HWND) {
+        // SAFETY: GetFocus queries our UI thread; fallback is a shown child.
+        let (active, remember) = incident_focus_redirect(
+            self.controls.outages,
+            unsafe { GetFocus() },
+            self.last_focus.get(),
+        );
+        if remember {
+            self.last_focus.set(fallback);
+        }
+        if active {
+            // SAFETY: The pane has focus on this thread and fallback is a shown child.
+            unsafe {
+                let _ = SetFocus(Some(fallback));
+            }
+        }
+    }
+
+    fn set_pill_hover(&self, hover: bool) {
+        if self.incident_viewport.hover.replace(hover) != hover {
+            invalidate(self.controls.outages);
+        }
+    }
+
+    fn update_pill_hover(&self, hwnd: HWND, hover: bool) {
+        if hover && !self.incident_viewport.hover.get() {
+            let mut event = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: The initialized event targets our child window.
+            if let Err(error) = unsafe { TrackMouseEvent(&mut event) } {
+                self.app_log_write(
+                    &format!("Could not track the incident scrollbar pointer: {error}"),
+                    false,
+                );
+                return;
+            }
+        }
+        self.set_pill_hover(hover);
+    }
+
+    fn on_incident_message(
+        &self,
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> Option<LRESULT> {
+        let viewport = &self.incident_viewport;
+        match msg {
+            WM_GETDLGCODE => {
+                // SAFETY: A nonzero lparam for WM_GETDLGCODE points to the live input MSG.
+                let keydown = unsafe { (lparam.0 as *const MSG).as_ref() }
+                    .filter(|message| message.message == WM_KEYDOWN)
+                    .map(|message| message.wParam);
+                return Some(incident_dialog_code(keydown));
+            }
+            WM_KEYDOWN => {
+                let page = viewport.input_page()?;
+                let next = incident_key_target(page, VIRTUAL_KEY(wparam.0 as u16))?;
+                self.scroll_incidents(page, next);
+            }
+            WM_SETFOCUS | WM_KILLFOCUS | WM_UPDATEUISTATE => {
+                invalidate(hwnd);
+                return None;
+            }
+            WM_LBUTTONDOWN | WM_MOUSEMOVE => {
+                if msg == WM_LBUTTONDOWN {
+                    // SAFETY: A click focuses this live child on our thread.
+                    unsafe {
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                }
+                let Some(page) = viewport.input_page() else {
+                    return (msg == WM_LBUTTONDOWN).then_some(LRESULT(0));
+                };
+                let (width, height) = client_size(hwnd);
+                let pill = page.pill(
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width,
+                        height,
+                    },
+                    self.dpi(),
+                )?;
+                let x = low_word(lparam.0 as usize) as i16 as i32;
+                let y = high_word(lparam.0 as usize) as i16 as i32;
+                let over_thumb = pill.thumb.contains(x, y);
+                if msg == WM_LBUTTONDOWN {
+                    if over_thumb {
+                        // SAFETY: This click targets our live child; verify capture before dragging.
+                        let captured = unsafe {
+                            SetCapture(hwnd);
+                            GetCapture() == hwnd
+                        };
+                        if captured {
+                            viewport.drag.set(Some(PillDrag {
+                                grab: y - pill.thumb.y,
+                                last_y: y,
+                            }));
+                            invalidate(hwnd);
+                        } else {
+                            self.app_log_write(
+                                "Could not capture the incident scrollbar pointer",
+                                false,
+                            );
+                        }
+                    } else if pill.gutter.contains(x, y) {
+                        if y < pill.thumb.y {
+                            self.scroll_incidents(page, page.top.saturating_sub(page.visible));
+                        } else if y >= pill.thumb.y + pill.thumb.height {
+                            self.scroll_incidents(page, page.top + page.visible);
+                        }
+                    }
+                } else if let Some(mut drag) = viewport.drag.get() {
+                    if y != drag.last_y {
+                        drag.last_y = y;
+                        viewport.drag.set(Some(drag));
+                        self.scroll_incidents(page, pill.drag_row(y, drag.grab, page.bottom()));
+                    }
+                } else {
+                    self.update_pill_hover(hwnd, over_thumb);
+                }
+            }
+            WM_MOUSELEAVE => self.set_pill_hover(false),
+            WM_LBUTTONUP | WM_CAPTURECHANGED | WM_CANCELMODE => {
+                let dragging = viewport.drag.take().is_some();
+                if msg != WM_CAPTURECHANGED {
+                    self.release_incident_capture();
+                }
+                if dragging {
+                    self.set_pill_hover(false);
+                    invalidate(hwnd);
+                }
+            }
+            _ => return None,
+        }
+        Some(LRESULT(0))
     }
 
     fn update_incidents(&self, now: DateTime<Local>, layout: ui_layout::Layout, resized: bool) {
@@ -2325,25 +2612,13 @@ impl Shell {
             return;
         };
         if self.incident_viewport.needs_sync(page) {
-            let info = SCROLLINFO {
-                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-                fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
-                nMin: 0,
-                nMax: page.total_rows.saturating_sub(1) as i32,
-                nPage: page.visible as u32,
-                nPos: page.top as i32,
-                ..Default::default()
-            };
-            let scrollbar = self.controls.incident_scrollbar;
-            let overflow = page.bottom() > 0;
-            if !overflow {
+            if page.bottom() == 0 {
                 self.incident_viewport.wheel.set(0);
+                self.incident_viewport.drag.set(None);
+                self.set_pill_hover(false);
+                self.release_incident_capture();
             }
-            // SAFETY: `scrollbar` is our child window and `info` lives through the call.
-            unsafe {
-                let _ = EnableWindow(scrollbar, overflow);
-                SetScrollInfo(scrollbar, SB_CTL, &info, true);
-            }
+            invalidate(self.controls.outages);
         }
         if let Some(text) = text {
             self.set_caption(CAPTION_OUTAGES, self.controls.outages, &text);
@@ -2369,23 +2644,16 @@ impl Shell {
         };
         let x = low_word(lparam.0 as usize) as i16 as i32;
         let y = high_word(lparam.0 as usize) as i16 as i32;
-        let mut hit = false;
-        for hwnd in [self.controls.outages, self.controls.incident_scrollbar] {
-            let mut rect = RECT::default();
-            // SAFETY: `hwnd` is one of our children; `rect` is an output rectangle.
-            if let Err(error) = unsafe { GetWindowRect(hwnd, &mut rect) } {
-                self.app_log_write(
-                    &format!("Could not find the incident viewport: {error}"),
-                    true,
-                );
-                return true;
-            }
-            if x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom {
-                hit = true;
-                break;
-            }
+        let mut rect = RECT::default();
+        // SAFETY: outages is our live child and rect is an output rectangle.
+        if let Err(error) = unsafe { GetWindowRect(self.controls.outages, &mut rect) } {
+            self.app_log_write(
+                &format!("Could not find the incident viewport: {error}"),
+                true,
+            );
+            return true;
         }
-        if !hit {
+        if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
             return false;
         }
         let mut lines = 0u32;
@@ -3062,6 +3330,7 @@ impl Shell {
     fn hide_to_tray(&self) {
         let was_hidden = self.hidden.replace(true);
         self.leave_incidents();
+        self.pill_renderer.take();
         // SAFETY: `self.controls.main` is a valid top-level HWND owned by `self`.
         unsafe {
             let _ = ShowWindow(self.controls.main, SW_HIDE);
@@ -3243,23 +3512,6 @@ impl Shell {
                 _ => self.layout_window(true),
             },
             WM_EXITSIZEMOVE => self.save_window_placement(),
-            WM_VSCROLL if HWND(lparam.0 as *mut c_void) == self.controls.incident_scrollbar => {
-                if let Some(page) = self.incident_viewport.input_page() {
-                    let next = match SCROLLBAR_COMMAND(low_word(wparam.0) as i32) {
-                        SB_LINEUP => page.top.saturating_sub(1),
-                        SB_LINEDOWN => page.top + 1,
-                        SB_PAGEUP => page.top.saturating_sub(page.visible),
-                        SB_PAGEDOWN => page.top + page.visible,
-                        SB_TOP => 0,
-                        SB_BOTTOM => page.bottom(),
-                        // The retained cap is below the 16-bit position limit.
-                        SB_THUMBTRACK | SB_THUMBPOSITION => high_word(wparam.0) as usize,
-                        _ => return Some(LRESULT(0)),
-                    };
-                    self.incident_viewport.wheel.set(0);
-                    self.scroll_incidents(page, next);
-                }
-            }
             WM_VSCROLL if HWND(lparam.0 as *mut c_void) == self.controls.probe_scrollbar => {
                 let current = self.probe_scroll.get();
                 let page = self.probe_visible_rows.get().max(1);
@@ -3364,6 +3616,8 @@ impl Shell {
                 }
             }
             WM_DESTROY => {
+                self.leave_incidents();
+                self.pill_renderer.take();
                 self.tray.remove();
                 // The renderer must go before its window does.
                 let renderer = self.with_state(|state| state.renderer.take());
@@ -3481,10 +3735,9 @@ impl Shell {
             state.log_text = startup.clone();
             let started = state.engine.started_at();
             state.incident_startup = [
-                format!(
-                    "Incident log started: {} {}",
-                    LocaleTimes.date(&started),
-                    LocaleTimes.time(&started, true),
+                incident_start_line(
+                    &LocaleTimes.date(&started),
+                    &LocaleTimes.time(&started, true),
                 ),
                 format!("Contrac version: {}", release.header_version()),
             ];
@@ -3717,6 +3970,8 @@ pub fn run(engine: Engine) -> Result<()> {
         settings_shown: Cell::new(false),
         chart_layout: Cell::new(None),
         incident_viewport: IncidentViewport::default(),
+        pill_renderer: RefCell::default(),
+        pill_render_failed: Cell::new(false),
         rules: Cell::new([Rect::default(); MAX_RULES]),
         field_frame: Cell::new(Rect::default()),
         field_invalid: Cell::new(false),
@@ -3764,6 +4019,19 @@ pub fn run(engine: Engine) -> Result<()> {
     for button in controls.buttons() {
         // SAFETY: `button` is a valid child button HWND and `button_proc` is a valid subclass proc.
         let _ = unsafe { SetWindowSubclass(button, Some(button_proc), BUTTON_SUBCLASS_ID, 0) };
+    }
+    // SAFETY: outages is our live child HWND and incident_proc is a valid subclass callback.
+    if !unsafe {
+        SetWindowSubclass(
+            controls.outages,
+            Some(incident_proc),
+            INCIDENT_SUBCLASS_ID,
+            0,
+        )
+    }
+    .as_bool()
+    {
+        return Err(anyhow!("Could not install the incident log input handler"));
     }
     if !controls.tips.is_invalid() {
         // Wide enough for the sentence about local addresses on two
@@ -3895,6 +4163,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incident_start_copy_uses_the_localized_date_and_time() {
+        assert_eq!(
+            incident_start_line("12/11/2026", "7:32:09 AM"),
+            "Started on 12/11/2026 7:32:09 AM"
+        );
+    }
+
+    #[test]
+    fn incident_keyboard_claims_only_scroll_keys_and_end_resumes_following() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_TAB;
+        let mut position = IncidentPosition::Inspecting(ScrollAnchor::Incident(6));
+        let page = position.reconcile(0, 24, 5, false);
+        for (key, target) in [
+            (VK_UP, 7),
+            (VK_DOWN, 9),
+            (VK_PRIOR, 3),
+            (VK_NEXT, 13),
+            (VK_HOME, 0),
+            (VK_END, 19),
+        ] {
+            assert_eq!(incident_key_target(page, key), Some(target));
+            assert_eq!(
+                incident_dialog_code(Some(WPARAM(key.0 as usize))).0,
+                (DLGC_WANTARROWS | DLGC_WANTMESSAGE) as isize
+            );
+        }
+        assert_eq!(incident_dialog_code(None).0, DLGC_WANTARROWS as isize);
+        assert_eq!(
+            incident_dialog_code(Some(WPARAM(VK_TAB.0 as usize))).0,
+            DLGC_WANTARROWS as isize
+        );
+        assert_eq!(incident_key_target(page, VK_TAB), None);
+        position.select(0, page, incident_key_target(page, VK_END).unwrap());
+        assert_eq!(position, IncidentPosition::FollowLatest);
+    }
+
+    #[test]
+    fn hiding_incidents_redirects_active_and_remembered_focus_independently() {
+        let pane = HWND(std::ptr::without_provenance_mut(1));
+        let other = HWND(std::ptr::without_provenance_mut(2));
+        assert_eq!(incident_focus_redirect(pane, pane, other), (true, true));
+        assert_eq!(incident_focus_redirect(pane, other, pane), (false, true));
+        assert_eq!(incident_focus_redirect(pane, other, other), (false, false));
+    }
+
+    #[test]
     fn following_tracks_the_last_page_and_inspecting_keeps_its_anchor_through_eviction() {
         let mut position = IncidentPosition::default();
         let page = position.reconcile(0, 501, 5, false);
@@ -3950,9 +4264,13 @@ mod tests {
         assert_eq!(viewport.input_page(), Some(page));
         assert!(!viewport.needs_sync(page));
         viewport.wheel.set(60);
+        viewport.hover.set(true);
+        viewport.drag.set(Some(PillDrag { grab: 3, last_y: 7 }));
         viewport.leave();
         assert_eq!(viewport.input_page(), None);
         assert_eq!(viewport.wheel.get(), 0);
+        assert!(!viewport.hover.get());
+        assert!(viewport.drag.get().is_none());
         let grew = viewport.grew(5);
         assert!(!grew);
         assert_eq!(position.reconcile(0, 6, 5, grew).top, 1);

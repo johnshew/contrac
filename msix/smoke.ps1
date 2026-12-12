@@ -82,6 +82,7 @@ namespace ContracSmoke {
         [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetExitCodeProcess(IntPtr process, out uint exitCode);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr handle);
         [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr handle);
+        [DllImport("user32.dll")] public static extern int GetWindowLongW(IntPtr handle, int index);
         [DllImport("user32.dll")] public static extern int GetDlgCtrlID(IntPtr handle);
         [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -233,13 +234,13 @@ try {
     if ($log[0].Text -match 'Registry (loading|saving) issue') { throw 'Startup reported a registry error.' }
     $visible = { param($control) [ContracSmoke.Native]::IsWindowVisible($control.Handle) }
     $incidentPane = @($controls | Where-Object { $_.Class -eq 'Static' -and (& $visible $_) -and
-            $_.Text -cmatch '\AIncident log started:' })
+            $_.Text -cmatch '\AStarted on ' })
     if ($incidentPane.Count -ne 1) {
         throw 'Missing one visible incident pane.'
     }
     $startupRows = $incidentPane[0].Text
     $incidentFields = [regex]::Match($startupRows,
-        '\AIncident log started: \S[^\r\n]*[^\S\r\n]+\S[^\r\n]*\r\nContrac version: (\S[^\r\n]*)\z')
+        '\AStarted on \S[^\r\n]*[^\S\r\n]+\S[^\r\n]*\r\nContrac version: (\S[^\r\n]*)\z')
     if (-not $incidentFields.Success) {
         throw 'Missing the two visible incident startup rows with their start date, time and version.'
     }
@@ -253,25 +254,16 @@ try {
     }
     if ($incidentVersion -cne $expectedIncidentVersion) { throw 'Incident pane and startup line report different versions.' }
     $visibleScrollbars = { @($controls | Where-Object { $_.Class -eq 'ScrollBar' -and (& $visible $_) }) }
-    $incidentScrollbar = @(& $visibleScrollbars)
-    if ($incidentScrollbar.Count -ne 1) { throw 'Missing one visible incident scrollbar.' }
+    $incidentStyle = [ContracSmoke.Native]::GetWindowLongW($incidentPane[0].Handle, -16)
+    if (($incidentStyle -band 0x10000) -eq 0) { throw 'The incident pane is not a tab stop.' }
     $assertIncidents = {
-        $scrollbars = @(& $visibleScrollbars)
-        if ($scrollbars.Count -ne 1 -or $scrollbars[0].Handle -ne $incidentScrollbar[0].Handle -or
-            [ContracSmoke.Native]::IsWindowEnabled($incidentScrollbar[0].Handle)) {
-            throw 'The incident scrollbar should be visible but disabled when the startup rows fit.'
+        if (@(& $visibleScrollbars).Count -ne 0) {
+            throw 'Chart view has a visible native scrollbar control.'
         }
-        if (-not (& $visible $incidentPane[0]) -or [ContracSmoke.Native]::Text($incidentPane[0].Handle) -cne $startupRows) {
-            throw 'The incident start and version rows are not visible in the incident pane.'
-        }
-        $pane = New-Object ContracSmoke.Native+Rectangle
-        $scrollbar = New-Object ContracSmoke.Native+Rectangle
-        if (-not [ContracSmoke.Native]::GetWindowRect($incidentPane[0].Handle, [ref]$pane) -or
-            -not [ContracSmoke.Native]::GetWindowRect($incidentScrollbar[0].Handle, [ref]$scrollbar) -or
-            $pane.Left -ge $pane.Right -or $pane.Top -ge $pane.Bottom -or
-            $scrollbar.Left -ge $scrollbar.Right -or $pane.Right -ne $scrollbar.Left -or
-            $pane.Top -ne $scrollbar.Top -or $pane.Bottom -ne $scrollbar.Bottom) {
-            throw 'The incident scrollbar does not sit immediately beside the full height of the incident pane.'
+        if (-not (& $visible $incidentPane[0]) -or
+            [ContracSmoke.Native]::Text($incidentPane[0].Handle) -cne $startupRows -or
+            [ContracSmoke.Native]::GetWindowLongW($incidentPane[0].Handle, -16) -ne $incidentStyle) {
+            throw 'The same incident pane, startup rows and style should be visible.'
         }
     }
     & $assertIncidents
@@ -298,7 +290,7 @@ try {
     $loss = @($controls | Where-Object { $_.Class -eq 'Static' -and $_.Text -cmatch $lossPattern })
     if ($loss.Count -ne 1 -or -not (& $visible $loss[0])) { throw 'Missing control: loss figure' }
     # Everything the chart view shows, which the settings panel takes the place of.
-    $chartView = @($chartButtons | ForEach-Object { $buttons[$_] }) + $unit[0] + $chart[0] + $status[0] + $loss[0] + $incidentPane[0] + $incidentScrollbar[0]
+    $chartView = @($chartButtons | ForEach-Object { $buttons[$_] }) + $unit[0] + $chart[0] + $status[0] + $loss[0] + $incidentPane[0]
 
     # The settings panel: opened with its menu command (230), which changes nothing by
     # itself. Nothing is typed, and nothing pressed except the way back, so no setting
@@ -402,15 +394,13 @@ try {
         }
     }
     if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not open Messages.' }
-    if (-not (& $waitFor { (& $visible $log[0]) -and -not (& $visible $incidentPane[0]) -and
-                -not (& $visible $incidentScrollbar[0]) })) {
-        throw 'Messages did not replace the incident pane and scrollbar.'
+    if (-not (& $waitFor { (& $visible $log[0]) -and -not (& $visible $incidentPane[0]) })) {
+        throw 'Messages did not replace the incident pane.'
     }
     & $assertBelowChart $log[0]
     if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not close Messages.' }
-    if (-not (& $waitFor { -not (& $visible $log[0]) -and (& $visible $incidentPane[0]) -and
-                (& $visible $incidentScrollbar[0]) })) {
-        throw 'Closing Messages did not restore the incident pane and scrollbar.'
+    if (-not (& $waitFor { -not (& $visible $log[0]) -and (& $visible $incidentPane[0]) })) {
+        throw 'Closing Messages did not restore the incident pane.'
     }
     & $assertIncidents
     & $assertBelowChart $incidentPane[0]

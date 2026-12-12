@@ -329,19 +329,7 @@ impl ChartRenderer {
     /// from the GPU, and a hardware target loads the graphics driver into
     /// the process: over ten megabytes held all day by a tray program.
     fn create_target(&self) -> Result<ID2D1DCRenderTarget> {
-        let properties = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
-            // The only format a DC target takes.
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_IGNORE,
-            },
-            dpiX: self.dpi,
-            dpiY: self.dpi,
-            ..Default::default()
-        };
-        // SAFETY: `self.d2d` is a live factory and `properties` is fully initialized.
-        unsafe { self.d2d.CreateDCRenderTarget(&properties) }
+        software_dc_target(&self.d2d, self.dpi)
     }
 
     #[cfg(test)]
@@ -825,6 +813,107 @@ fn text_format(
     }
 }
 
+fn software_dc_target(factory: &ID2D1Factory, dpi: f32) -> Result<ID2D1DCRenderTarget> {
+    let properties = D2D1_RENDER_TARGET_PROPERTIES {
+        r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: dpi,
+        dpiY: dpi,
+        ..Default::default()
+    };
+    // SAFETY: `factory` is live and `properties` is fully initialized.
+    unsafe { factory.CreateDCRenderTarget(&properties) }
+}
+
+#[derive(Default)]
+pub struct PillRenderer(Option<DeviceResources>);
+
+impl PillRenderer {
+    pub fn set_dpi(&self, dpi: f32) {
+        if let Some(device) = &self.0 {
+            // SAFETY: The device owns a live render target.
+            unsafe { device.target.SetDpi(dpi, dpi) };
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        dc: HDC,
+        geometry: crate::ui_layout::IncidentPill,
+        dpi: f32,
+        background: u32,
+        foreground: u32,
+    ) -> Result<()> {
+        match self.render_once(dc, geometry, dpi, background, foreground) {
+            Err(error) if error.code() == D2DERR_RECREATE_TARGET => {
+                self.render_once(dc, geometry, dpi, background, foreground)
+            }
+            result => result,
+        }
+    }
+
+    fn render_once(
+        &mut self,
+        dc: HDC,
+        geometry: crate::ui_layout::IncidentPill,
+        dpi: f32,
+        background: u32,
+        foreground: u32,
+    ) -> Result<()> {
+        let device = match self.0.take() {
+            Some(device) => device,
+            None => {
+                // SAFETY: Factory creation needs no external pointers.
+                let factory: ID2D1Factory =
+                    unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)? };
+                let target = software_dc_target(&factory, dpi)?;
+                // SAFETY: The new target is live and the color is initialized.
+                let brush = unsafe {
+                    target.CreateSolidColorBrush(&d2d_color(Color::rgb(foreground)), None)?
+                };
+                DeviceResources { target, brush }
+            }
+        };
+        let (gutter, thumb) = (geometry.gutter, geometry.thumb);
+        let bounds = RECT {
+            left: gutter.x,
+            top: gutter.y,
+            right: gutter.x + gutter.width,
+            bottom: gutter.y + gutter.height,
+        };
+        let dip = |px| px as f32 * DIPS_PER_INCH / dpi;
+        let (left, top) = (thumb.x - gutter.x, thumb.y - gutter.y);
+        let radius = dip(thumb.width.min(thumb.height)) / 2.0;
+        let pill = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: dip(left),
+                top: dip(top),
+                right: dip(left + thumb.width),
+                bottom: dip(top + thumb.height),
+            },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        // SAFETY: `dc` is valid throughout the paint, bounds have positive area,
+        // the brush belongs to this target, and BeginDraw is paired with EndDraw.
+        unsafe {
+            device.target.BindDC(dc, &bounds)?;
+            device.brush.SetColor(&d2d_color(Color::rgb(foreground)));
+            device.target.BeginDraw();
+            device
+                .target
+                .Clear(Some(&d2d_color(Color::rgb(background))));
+            device.target.FillRoundedRectangle(&pill, &device.brush);
+            device.target.EndDraw(None, None)?;
+        }
+        self.0 = Some(device);
+        Ok(())
+    }
+}
+
 fn d2d_color(color: Color) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: color.r,
@@ -912,6 +1001,42 @@ mod tests {
                 let _ = DeleteObject(self.bitmap.into());
                 let _ = DeleteDC(self.dc);
             }
+        }
+    }
+
+    #[test]
+    fn scrollbar_pill_paints_only_the_gutter_at_each_dpi() {
+        use crate::ui_layout::{Rect, incident_pill, scale};
+        let mut renderer = PillRenderer::default();
+        for dpi in [96, 192] {
+            let pane = Rect {
+                x: scale(4, dpi),
+                y: scale(4, dpi),
+                width: scale(100, dpi),
+                height: scale(50, dpi),
+            };
+            let pill = incident_pill(pane, dpi, 12, 5, 3).unwrap();
+            let width = pane.x + pane.width + 2;
+            let canvas = Canvas::new(width, pane.y + pane.height + 2);
+            let pixels = canvas.pixels();
+            let index = |x, y| (y * width + x) as usize;
+            renderer.set_dpi(dpi as f32);
+            renderer
+                .render(canvas.dc, pill, dpi as f32, 0xFFFFFF, 0x777777)
+                .unwrap();
+            let painted = canvas.pixels();
+            assert_eq!(
+                painted[index(pill.gutter.x - 1, pane.y)],
+                pixels[index(pill.gutter.x - 1, pane.y)]
+            );
+            assert_eq!(painted[index(pill.gutter.x, pane.y)], 0xFFFFFF);
+            assert_eq!(
+                painted[index(
+                    pill.thumb.x + pill.thumb.width / 2,
+                    pill.thumb.y + pill.thumb.height / 2
+                )],
+                0x777777
+            );
         }
     }
 

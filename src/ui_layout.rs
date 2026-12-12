@@ -19,6 +19,57 @@ impl Rect {
             height: height.max(0),
         }
     }
+
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IncidentPill {
+    pub gutter: Rect,
+    pub thumb: Rect,
+}
+
+impl IncidentPill {
+    pub fn drag_row(self, y: i32, grab: i32, bottom: usize) -> usize {
+        let travel = self.gutter.height - self.thumb.height;
+        let offset = (y - grab - self.gutter.y).clamp(0, travel) as i64;
+        ((offset * bottom as i64 + travel as i64 / 2) / travel as i64) as usize
+    }
+}
+
+pub fn incident_pill(
+    pane: Rect,
+    dpi: u32,
+    total: usize,
+    visible: usize,
+    top: usize,
+) -> Option<IncidentPill> {
+    if visible == 0 || visible >= total || pane.width < 2 || pane.height < 2 {
+        return None;
+    }
+    let gutter_width = scale(12, dpi).clamp(1, pane.width - 1);
+    let gutter = Rect::new(
+        pane.x + pane.width - gutter_width,
+        pane.y,
+        gutter_width,
+        pane.height,
+    );
+    let width = scale(6, dpi).clamp(1, gutter_width);
+    let proportional = (pane.height as usize * visible / total) as i32;
+    let minimum = scale(24, dpi).min(pane.height * 2 / 3);
+    let height = proportional.max(minimum).clamp(1, pane.height - 1);
+    let travel = (pane.height - height) as usize;
+    let bottom = total - visible;
+    let offset = (travel * top.min(bottom) + bottom / 2) / bottom;
+    let thumb = Rect::new(
+        gutter.x + (gutter.width - width) / 2,
+        gutter.y + offset as i32,
+        width,
+        height,
+    );
+    Some(IncidentPill { gutter, thumb })
 }
 
 pub const RANGE_COUNT: usize = 4;
@@ -93,7 +144,6 @@ pub struct Layout {
     pub more: Rect,
     pub chart: Rect,
     pub incident_body: Rect,
-    pub incident_scrollbar: Rect,
     pub incident_capacity: usize,
     pub messages: Rect,
     /// A one-pixel line separating the status line from what is above it.
@@ -194,7 +244,7 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
     let (mut y, below) = chart_offsets(dpi);
     let flexible = (client_height - y - below).max(0);
     let row_height = s(ROW_HEIGHT).max(1);
-    let (rows, messages_height, scroll_width, panel_gap) = match mode {
+    let (rows, messages_height, panel_gap) = match mode {
         PanelMode::Incidents => {
             let gap = s(GAP).min(flexible);
             let room = flexible - gap;
@@ -204,24 +254,18 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
                 0
             }
             .min(MAX_PANEL_ROWS);
-            let scrollbar = if rows > 0 {
-                s(SCROLLBAR_WIDTH).max(1).min(width - 1)
-            } else {
-                0
-            };
-            (rows, 0, scrollbar, gap)
+            (rows, 0, gap)
         }
         PanelMode::Messages => {
             let messages = (MAX_PANEL_ROWS as i32 * row_height).min(flexible);
-            (0, messages, 0, s(GAP).min(flexible - messages))
+            (0, messages, s(GAP).min(flexible - messages))
         }
     };
     let body_height = rows as i32 * row_height;
     let panel_height = body_height + messages_height;
     let chart = Rect::new(margin, y, width, flexible - panel_height - panel_gap);
     y += chart.height + panel_gap;
-    let incident_body = Rect::new(margin, y, width - scroll_width, body_height);
-    let incident_scrollbar = Rect::new(right - scroll_width, y, scroll_width, body_height);
+    let incident_body = Rect::new(margin, y, width, body_height);
     let messages = Rect::new(margin, y, width, messages_height);
     y += body_height + messages_height + s(GAP);
 
@@ -238,7 +282,6 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
         more,
         chart,
         incident_body,
-        incident_scrollbar,
         incident_capacity: rows,
         messages,
         hairline,
@@ -496,7 +539,6 @@ mod tests {
             layout.more,
             layout.chart,
             layout.incident_body,
-            layout.incident_scrollbar,
             layout.messages,
             layout.hairline,
             layout.status,
@@ -585,7 +627,7 @@ mod tests {
         assert_tidy(&layout, 624, 441);
         assert_eq!(layout.incident_body.height, 90);
         assert_eq!(layout.incident_body.height, messages.messages.height);
-        assert_eq!(layout.incident_scrollbar, Rect::new(596, 314, 16, 90));
+        assert_eq!(layout.incident_body, messages.messages);
         assert_eq!(
             layout.incident_body.y - (layout.chart.y + layout.chart.height),
             6
@@ -806,10 +848,6 @@ mod tests {
         assert_eq!(double.hairline.height, 1);
         assert_eq!(double.chart.width, normal.chart.width * 2);
         assert_eq!(double.incident_body.height, normal.incident_body.height * 2);
-        assert_eq!(
-            double.incident_scrollbar.width,
-            normal.incident_scrollbar.width * 2
-        );
         let (panel, panel_double) = (
             settings_layout(640, 480, 96, 4),
             settings_layout(1280, 960, 192, 4),
@@ -857,8 +895,35 @@ mod tests {
         assert_eq!(layout(25, 95, 96, mode).incident_capacity, 0);
         let narrow = layout(26, 95, 96, mode);
         assert_eq!(narrow.incident_capacity, 1);
-        assert_eq!(narrow.incident_body.width, 1);
-        assert_eq!(narrow.incident_scrollbar.width, 1);
+        assert_eq!(narrow.incident_body.width, 2);
+    }
+
+    #[test]
+    fn incident_pill_is_centered_in_an_overflow_only_gutter() {
+        let pane = Rect::new(12, 314, 600, 90);
+        assert_eq!(incident_pill(pane, 96, 5, 5, 0), None);
+        let pill = incident_pill(pane, 96, 10, 5, 2).unwrap();
+        assert_eq!(pill.gutter, Rect::new(600, 314, 12, 90));
+        assert_eq!(pill.thumb, Rect::new(603, 332, 6, 45));
+        let bottom = incident_pill(pane, 96, 10, 5, 5).unwrap();
+        assert_eq!(bottom.thumb.y + bottom.thumb.height, 404);
+        let double = incident_pill(Rect::new(24, 628, 1200, 180), 192, 500, 5, 0).unwrap();
+        assert_eq!(double.gutter.width, 24);
+        assert_eq!(double.thumb.width, 12);
+        assert_eq!(double.thumb.height, 48);
+    }
+
+    #[test]
+    fn a_one_row_pane_preserves_thumb_travel_and_clamps_drag() {
+        let pane = Rect::new(0, 30, 100, 18);
+        let pill = incident_pill(pane, 96, 501, 1, 0).unwrap();
+        assert_eq!(pill.thumb.height, 12);
+        let grab = 4;
+        assert_eq!(pill.drag_row(20, grab, 500), 0);
+        assert_eq!(pill.drag_row(34, grab, 500), 0);
+        assert_eq!(pill.drag_row(37, grab, 500), 250);
+        assert_eq!(pill.drag_row(40, grab, 500), 500);
+        assert_eq!(pill.drag_row(62, grab, 500), 500);
     }
 
     #[test]
@@ -881,7 +946,6 @@ mod tests {
                 scale(GAP, dpi)
             );
             assert_eq!(layout.incident_body.height, 0);
-            assert_eq!(layout.incident_scrollbar.width, 0);
         }
         let clipped = layout(624, 100, 96, PanelMode::Messages);
         assert_eq!(clipped.messages.height, 29);
@@ -937,7 +1001,6 @@ mod tests {
             let clipped = layout(624, 90, 96, PanelMode::Incidents);
             assert_tidy(&clipped, 624, 90);
             assert_eq!(clipped.incident_capacity, 0);
-            assert_eq!(clipped.incident_scrollbar.width, 0);
         }
     }
 }
