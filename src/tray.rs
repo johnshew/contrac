@@ -20,8 +20,7 @@ pub const WM_TRAY: u32 = WM_APP + 1;
 
 const ICON_ID: u32 = 1;
 const TOOLTIP: &str = "Connection Tracker";
-/// The balloon's body line; the message itself goes in the title, as it
-/// always has.
+/// The status balloon's body line; its message goes in the title.
 const BALLOON_TEXT: &str = "Status";
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -65,23 +64,27 @@ pub fn taskbar_created_message() -> u32 {
     unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) }
 }
 
-/// Copies `text` into a fixed UTF-16 field, truncated to leave a terminator
-/// and never splitting a surrogate pair.
-fn copy_text(field: &mut [u16], text: &str) {
-    let capacity = field.len().saturating_sub(1);
-    let mut used = 0;
-    for character in text.chars() {
-        let mut units = [0u16; 2];
-        let units = character.encode_utf16(&mut units);
-        if used + units.len() > capacity {
-            break;
+fn display_text_prefix(text: &str, mut capacity: usize) -> &str {
+    for (index, ch) in text.char_indices() {
+        if ch == '\0' || ch.len_utf16() > capacity {
+            return &text[..index];
         }
-        field[used..used + units.len()].copy_from_slice(units);
-        used += units.len();
+        capacity -= ch.len_utf16();
     }
-    for unit in &mut field[used..] {
-        *unit = 0;
+    text
+}
+
+/// Copies the visible prefix into a fixed UTF-16 field, leaving a terminator.
+fn copy_text(field: &mut [u16], text: &str) {
+    let prefix = display_text_prefix(text, field.len().saturating_sub(1));
+    field.fill(0);
+    for (slot, unit) in field.iter_mut().zip(prefix.encode_utf16()) {
+        *slot = unit;
     }
+}
+
+pub fn problem_body_text(message: &str) -> &str {
+    display_text_prefix(message, NOTIFYICONDATAW::default().szInfo.len() - 1)
 }
 
 /// The resource number of the notification-area icon to show: drawn for a
@@ -169,15 +172,34 @@ impl Tray {
 
     /// Raises a balloon (a toast on current Windows) titled `message`.
     pub fn notify(&self, message: &str) -> bool {
+        Self::send_notification(&self.notification_data(message, BALLOON_TEXT))
+    }
+
+    pub fn notify_problem(&self, message: &str) -> bool {
+        self.problem_notification_data(message)
+            .is_some_and(|data| Self::send_notification(&data))
+    }
+
+    fn problem_notification_data(&self, message: &str) -> Option<NOTIFYICONDATAW> {
+        let data = self.notification_data("Contrac", message);
+        // An empty NIF_INFO body dismisses the active notification.
+        (data.szInfo[0] != 0).then_some(data)
+    }
+
+    fn notification_data(&self, title: &str, body: &str) -> NOTIFYICONDATAW {
         let mut data = self.data();
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
         data.hBalloonIcon = self.large_icon;
-        copy_text(&mut data.szInfo, BALLOON_TEXT);
-        copy_text(&mut data.szInfoTitle, message);
+        copy_text(&mut data.szInfo, body);
+        copy_text(&mut data.szInfoTitle, title);
+        data
+    }
+
+    fn send_notification(data: &NOTIFYICONDATAW) -> bool {
         // SAFETY: `data` is a whole NOTIFYICONDATAW with its size set and
         // terminated texts, alive for the call.
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, data) }.as_bool()
     }
 
     /// Shows the context menu at a screen position and waits for a choice.
@@ -283,8 +305,74 @@ mod tests {
         copy_text(&mut field, "abcd\u{1F600}");
         assert_eq!(field, [97, 98, 99, 100, 0, 0]);
 
+        copy_text(&mut field, "ab\0cd");
+        assert_eq!(field, [97, 98, 0, 0, 0, 0]);
+
         let mut empty: [u16; 0] = [];
         copy_text(&mut empty, "abc");
+    }
+
+    fn test_tray() -> Tray {
+        Tray::new(
+            HWND(std::ptr::without_provenance_mut(1)),
+            HICON(std::ptr::without_provenance_mut(2)),
+            HICON(std::ptr::without_provenance_mut(3)),
+        )
+    }
+
+    fn assert_notification(tray: &Tray, data: &NOTIFYICONDATAW, title: &str, body: &str) {
+        assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_eq!(data.hWnd, tray.hwnd);
+        assert_eq!(data.uID, ICON_ID);
+        assert_eq!(data.uFlags, NIF_INFO);
+        assert_eq!(data.dwInfoFlags, NIIF_USER | NIIF_LARGE_ICON);
+        assert_eq!(data.hBalloonIcon, tray.large_icon);
+        assert_ne!(data.hBalloonIcon, tray.small_icon.get());
+        for (field, text) in [(&data.szInfoTitle[..], title), (&data.szInfo[..], body)] {
+            let expected: Vec<u16> = text.encode_utf16().collect();
+            assert_eq!(&field[..expected.len()], expected);
+            assert_eq!(field[expected.len()], 0);
+            assert!(field[expected.len()..].iter().all(|&unit| unit == 0));
+        }
+    }
+
+    #[test]
+    fn problem_notification_uses_the_body_and_preserves_whole_utf16_characters() {
+        let tray = test_tray();
+        let over_title_limit = "x".repeat(80);
+        let ascii_full = "x".repeat(255);
+        let emoji_fits = format!("{}\u{1F600}", "x".repeat(253));
+        let emoji_does_not_fit = "x".repeat(254);
+        for (message, expected_body) in [
+            (over_title_limit.clone(), over_title_limit.as_str()),
+            (format!("{ascii_full}suffix"), ascii_full.as_str()),
+            (format!("{emoji_fits}x"), emoji_fits.as_str()),
+            (
+                format!("{emoji_does_not_fit}\u{1F600}x"),
+                emoji_does_not_fit.as_str(),
+            ),
+            ("Could not save\0more details".to_string(), "Could not save"),
+        ] {
+            let data = tray.problem_notification_data(&message).unwrap();
+            assert_notification(&tray, &data, "Contrac", expected_body);
+        }
+    }
+
+    #[test]
+    fn empty_problem_body_does_not_build_a_notification() {
+        let tray = test_tray();
+        for message in ["", "\0detail"] {
+            assert!(tray.problem_notification_data(message).is_none());
+        }
+    }
+
+    #[test]
+    fn status_notifications_keep_the_message_in_the_title() {
+        let tray = test_tray();
+        for title in [crate::engine::DISCONNECTED, "Report saved"] {
+            let data = tray.notification_data(title, BALLOON_TEXT);
+            assert_notification(&tray, &data, title, "Status");
+        }
     }
 
     #[test]
