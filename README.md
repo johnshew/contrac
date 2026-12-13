@@ -27,8 +27,10 @@ a log of every outage that you can show your provider.
   and brings the existing window to the front if launched again.
 
 In Settings you can change which addresses are checked (one to eight, in a
-scrollable list), choose where log files are saved, turn on **Start with
-Windows** or **Start in system tray**, or **Reset settings** back to defaults.
+scrollable list), choose where log files are saved, or turn off **Show incident
+log** to give the chart more room. Hiding the incident log does not stop outage
+logging. You can also turn on **Start with Windows** or **Start in system tray**,
+or use **Reset settings** to return to defaults.
 
 ## Install
 
@@ -104,7 +106,7 @@ UI framework. The chart is drawn with Direct2D.
 | `src/ui_win32.rs`, `src/ui_layout.rs`, `src/ui_theme.rs`, `src/ui_locale.rs` | The window, its layout, colours, and Windows-locale time/date formatting. |
 | `src/tray.rs` | The tray icon and notifications. |
 | `src/startup.rs` | Start with Windows (`StartupTask` when packaged, `HKCU` Run key when unpackaged). |
-| `src/settings.rs` | Settings stored in the registry (scale, time range, probes, log folder, startup, window placement). |
+| `src/settings.rs` | Settings stored in the registry (scale, time range, probes, log folder, incident log visibility, startup, window placement). |
 | `msix/` | Packaging, test and Store release scripts. |
 
 ## Licence

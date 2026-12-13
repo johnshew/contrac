@@ -17,6 +17,7 @@ const TOP: &str = "GraphMax";
 const TIME_RANGE: &str = "TimeRange";
 const PROVIDERS: &str = "Providers";
 const LOG_FOLDER: &str = "LogFolder";
+const SHOW_INCIDENT_LOG: &str = "ShowIncidentLog";
 const START_MINIMIZED: &str = "StartMinimized";
 const WINDOW_PLACEMENT: &str = "WindowPlacement";
 
@@ -195,6 +196,19 @@ pub fn save_log_folder(root: &RegKey, path: &str, folder: Option<&str>) -> io::R
     }
 }
 
+/// Only an explicit `REG_DWORD` 0 hides the incident log.
+pub fn load_show_incident_log(root: &RegKey, path: &str) -> io::Result<bool> {
+    Ok(read::<u32>(root, path, SHOW_INCIDENT_LOG)? != Some(0))
+}
+
+pub fn save_show_incident_log(root: &RegKey, path: &str, shown: bool) -> io::Result<()> {
+    if shown {
+        clear(root, path, SHOW_INCIDENT_LOG)
+    } else {
+        write(root, path, SHOW_INCIDENT_LOG, &0u32)
+    }
+}
+
 const PERSONALIZE_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
 
 /// Whether the user's "app mode" is dark. `root` is `HKEY_CURRENT_USER`.
@@ -243,6 +257,7 @@ pub fn reset_all(root: &RegKey, path: &str) -> io::Result<()> {
         LOG_FOLDER,
         START_MINIMIZED,
         WINDOW_PLACEMENT,
+        SHOW_INCIDENT_LOG,
     ] {
         clear(root, path, name)?;
     }
@@ -311,6 +326,7 @@ mod tests {
         assert_eq!(load_time_range(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
+        assert!(load_show_incident_log(&test.root, &test.path).unwrap());
         assert!(!load_start_minimized(&test.root, &test.path).unwrap());
         assert_eq!(load_window_placement(&test.root, &test.path).unwrap(), None);
         // Reading creates nothing.
@@ -356,6 +372,7 @@ mod tests {
         save_providers(&test.root, &test.path, Some(&["1.1.1.1".into()])).unwrap();
         save_log_folder(&test.root, &test.path, Some(r"C:\Logs")).unwrap();
         save_start_minimized(&test.root, &test.path, true).unwrap();
+        save_show_incident_log(&test.root, &test.path, false).unwrap();
         save_window_placement(
             &test.root,
             &test.path,
@@ -376,6 +393,14 @@ mod tests {
         assert_eq!(load_providers(&test.root, &test.path).unwrap(), None);
         assert_eq!(load_log_folder(&test.root, &test.path).unwrap(), None);
         assert!(!load_start_minimized(&test.root, &test.path).unwrap());
+        assert!(load_show_incident_log(&test.root, &test.path).unwrap());
+        assert_eq!(
+            test.key()
+                .get_raw_value(SHOW_INCIDENT_LOG)
+                .unwrap_err()
+                .kind(),
+            ErrorKind::NotFound
+        );
         assert_eq!(load_window_placement(&test.root, &test.path).unwrap(), None);
     }
 
@@ -395,6 +420,25 @@ mod tests {
         assert!(load_time_range(&test.root, &test.path).is_err());
         key.set_value(START_MINIMIZED, &"not a number").unwrap();
         assert!(load_start_minimized(&test.root, &test.path).is_err());
+    }
+
+    #[test]
+    fn incident_log_visibility_round_trips_and_clears_to_default() {
+        let test = TestKey::new();
+        save_show_incident_log(&test.root, &test.path, false).unwrap();
+        let key = test.key();
+        assert_eq!(key.get_value::<u32, _>(SHOW_INCIDENT_LOG).unwrap(), 0);
+        assert!(!load_show_incident_log(&test.root, &test.path).unwrap());
+
+        save_show_incident_log(&test.root, &test.path, true).unwrap();
+        assert_eq!(
+            key.get_raw_value(SHOW_INCIDENT_LOG).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        assert!(load_show_incident_log(&test.root, &test.path).unwrap());
+
+        key.set_value(SHOW_INCIDENT_LOG, &"not a number").unwrap();
+        assert!(load_show_incident_log(&test.root, &test.path).is_err());
     }
 
     #[test]
