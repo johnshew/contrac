@@ -12,6 +12,8 @@ a log of every outage that you can show your provider.
   replies over the last minute, ten minutes, hour or day.
 - Marks an outage when none of them answers, shows a notification, and turns
   the tray icon red until the connection returns.
+- Explains app problems in the notification body and holds back repeats of the
+  same message for 30 seconds. Outage and report-saved notifications are unaffected.
 - Appends each outage to a log file with its start, end and length.
 - Shows messages for up to 500 completed outages from this run below the chart,
   oldest to newest, regardless of the selected chart range. The list follows

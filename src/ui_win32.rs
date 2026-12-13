@@ -16,6 +16,7 @@
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Duration, Local};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
@@ -662,8 +663,7 @@ struct Shell {
     /// deactivated. Only dialogs restore it on their own.
     last_focus: Cell<HWND>,
     show_incident_log: Cell<bool>,
-    /// `None` once the tray icon is registered.
-    pending_problem_alerts: RefCell<Option<Vec<String>>>,
+    problem_alerts: ProblemAlerts,
     panic_reported: Cell<bool>,
     // Read while drawing, when `state` may be borrowed further up the stack.
     dark: Cell<bool>,
@@ -720,20 +720,75 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn debug_line(message: &str) {
-    let text = wide(&format!("{message}\r\n"));
+    let line = format!("{message}\r\n");
+    let text = if line.contains('\0') {
+        wide(&line.replace('\0', "\\0"))
+    } else {
+        wide(&line)
+    };
     // SAFETY: `text` is a NUL-terminated UTF-16 buffer live for the call.
     unsafe { OutputDebugStringW(PCWSTR(text.as_ptr())) };
 }
 
-fn tray_problem_title(message: &str) -> &str {
-    let mut remaining = 63;
-    for (index, ch) in message.char_indices() {
-        if ch == '\0' || ch.len_utf16() > remaining {
-            return &message[..index];
+const PROBLEM_ALERT_LIMIT: usize = 32;
+const PROBLEM_REPEAT_WINDOW: std::time::Duration = std::time::Duration::from_secs(30);
+
+struct ProblemAlerts {
+    /// `None` once the tray icon is registered.
+    pending_problem_alerts: RefCell<Option<VecDeque<String>>>,
+    recent_attempts: RefCell<VecDeque<(String, Instant)>>,
+}
+
+impl ProblemAlerts {
+    fn new() -> Self {
+        Self {
+            pending_problem_alerts: RefCell::new(Some(VecDeque::new())),
+            recent_attempts: RefCell::new(VecDeque::new()),
         }
-        remaining -= ch.len_utf16();
     }
-    message
+
+    fn report(&self, message: &str, now: Instant, send: impl FnOnce(&str)) {
+        let body = tray::problem_body_text(message);
+        if body.is_empty() {
+            return;
+        }
+        if let Some(pending) = self.pending_problem_alerts.borrow_mut().as_mut() {
+            if !pending.iter().any(|queued| queued == body) {
+                if pending.len() == PROBLEM_ALERT_LIMIT {
+                    pending.pop_front();
+                }
+                pending.push_back(body.to_owned());
+            }
+            return;
+        }
+        // Record even failed attempts and release the borrow before the shell call re-enters.
+        if self.record_attempt(body, now) {
+            send(body);
+        }
+    }
+
+    fn record_attempt(&self, body: &str, now: Instant) -> bool {
+        let mut recent = self.recent_attempts.borrow_mut();
+        recent
+            .retain(|(_, sent_at)| now.saturating_duration_since(*sent_at) < PROBLEM_REPEAT_WINDOW);
+        if recent.iter().any(|(sent, _)| sent == body) {
+            return false;
+        }
+        if recent.len() == PROBLEM_ALERT_LIMIT {
+            recent.pop_front();
+        }
+        recent.push_back((body.to_owned(), now));
+        true
+    }
+
+    fn finish_registration(&self, added: bool, mut send: impl FnMut(&str)) {
+        if added {
+            let pending = self.pending_problem_alerts.take();
+            for body in pending.into_iter().flatten() {
+                self.report(&body, Instant::now(), &mut send);
+            }
+        }
+    }
 }
 
 fn low_word(value: usize) -> u32 {
@@ -1274,32 +1329,24 @@ impl Shell {
         let entry = utils::log_entry(Local::now(), message);
         debug_line(entry.trim_start_matches("\r\n"));
         if problem {
-            let title = tray_problem_title(message);
-            if let Some(pending) = self.pending_problem_alerts.borrow_mut().as_mut() {
-                if !pending.iter().any(|queued| queued == title) {
-                    pending.push(title.to_owned());
-                }
-                return;
-            }
-            self.notify_problem(title);
+            self.problem_alerts
+                .report(message, Instant::now(), |body| self.notify_problem(body));
         }
     }
 
-    fn notify_problem(&self, title: &str) {
-        if !self.tray.notify(title) {
-            debug_line(&format!("Could not show the tray notification: {title}"));
+    fn notify_problem(&self, body: &str) {
+        if !self.tray.notify_problem(body) {
+            debug_line(&format!("Could not show the tray notification: {body}"));
         }
     }
 
     fn register_tray(&self) {
-        if !self.tray.add() {
+        let added = self.tray.add();
+        if !added {
             debug_line("Could not register the tray icon; will retry when the taskbar is created.");
-            return;
         }
-        let pending = self.pending_problem_alerts.take();
-        for title in pending.into_iter().flatten() {
-            self.notify_problem(&title);
-        }
+        self.problem_alerts
+            .finish_registration(added, |body| self.notify_problem(body));
     }
 
     /// Sets a control's text only when it differs from what is shown, so the
@@ -2147,7 +2194,10 @@ impl Shell {
             let _ = EndPaint(hwnd, &paint);
         }
         if let (Some(Err(error)), false) = (result, already_reported) {
-            self.app_log_write(&format!("Chart drawing issue: {}", error.message()), true);
+            self.app_log_write(
+                &format!("Could not draw the chart: {}", error.message()),
+                true,
+            );
         }
     }
 
@@ -2308,7 +2358,10 @@ impl Shell {
     fn report_save(&self, saved: std::io::Result<()>) {
         if let Err(error) = saved {
             self.app_log_write(
-                &format!("Registry saving issue: {:?}", anyhow::Error::from(error)),
+                &format!(
+                    "Could not save your settings: {:?}",
+                    anyhow::Error::from(error)
+                ),
                 true,
             );
         }
@@ -2691,7 +2744,7 @@ impl Shell {
                 true
             }
             Err(error) => {
-                self.app_log_write(&format!("error saving samples log {:#}", error), true);
+                self.app_log_write(&format!("Could not save the samples log: {error:#}"), true);
                 false
             }
         }
@@ -2721,7 +2774,7 @@ impl Shell {
                 self.app_log_write(&message, true);
             }
             if let Err(error) = result {
-                self.app_log_write(&format!("error saving timesout log {:#?}", error), true);
+                self.app_log_write(&format!("Could not save the outage log: {error:#?}"), true);
             }
         }
     }
@@ -3611,7 +3664,7 @@ impl Shell {
     fn report_panic(&self) {
         if !self.panic_reported.replace(true) {
             let _ = catch_unwind(AssertUnwindSafe(|| {
-                self.app_log_write("Internal error while handling a window message", true);
+                self.app_log_write("The Contrac window ran into a problem", true);
             }));
         }
     }
@@ -3692,7 +3745,7 @@ impl Shell {
         });
         self.update_crash_folder();
         for problem in problems {
-            self.app_log_write(&format!("Registry loading issue: {}", problem), true);
+            self.app_log_write(&format!("Could not load a saved setting: {problem}"), true);
         }
     }
 
@@ -3924,7 +3977,7 @@ pub fn run(engine: Engine) -> Result<()> {
         show_existing: show_existing_message(),
         last_focus: Cell::new(controls.ranges[0]),
         show_incident_log: Cell::new(true),
-        pending_problem_alerts: RefCell::new(Some(Vec::new())),
+        problem_alerts: ProblemAlerts::new(),
         panic_reported: Cell::new(false),
         dark: Cell::new(false),
         fonts: Cell::new(fonts),
@@ -4186,19 +4239,140 @@ mod tests {
     }
 
     #[test]
-    fn tray_problem_titles_fit_without_splitting_utf16_surrogates() {
-        let ascii = "x".repeat(63);
-        assert_eq!(tray_problem_title(&ascii), ascii);
-        assert_eq!(tray_problem_title(&format!("{ascii}x")), ascii);
-        let fits = format!("{}\u{1F6A8}", "x".repeat(61));
-        assert_eq!(tray_problem_title(&format!("{fits}x")), fits);
-        assert_eq!(fits.encode_utf16().count(), 63);
-        let does_not_fit = "x".repeat(62);
-        assert_eq!(
-            tray_problem_title(&format!("{does_not_fit}\u{1F6A8}x")),
-            does_not_fit
+    fn empty_problem_bodies_neither_queue_nor_send() {
+        let alerts = ProblemAlerts::new();
+        let now = Instant::now();
+        for message in ["", "\0detail"] {
+            alerts.report(message, now, |_| panic!("sent before registration"));
+        }
+        assert!(
+            alerts
+                .pending_problem_alerts
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .is_empty()
         );
-        assert_eq!(tray_problem_title("problem\0detail"), "problem");
+        alerts.finish_registration(true, |_| panic!("drained an empty alert"));
+        for message in ["", "\0detail"] {
+            alerts.report(message, now, |_| panic!("sent an empty alert"));
+        }
+        assert!(alerts.recent_attempts.borrow().is_empty());
+    }
+
+    #[test]
+    fn startup_and_live_problem_alerts_deduplicate_only_invisible_differences() {
+        let full = "x".repeat(255);
+        let short = "y".repeat(63);
+        let visible_a = format!("{short}A");
+        let visible_b = format!("{short}B");
+        let messages = [
+            format!("{full}A"),
+            format!("{full}B"),
+            "problem\0A".to_string(),
+            "problem\0B".to_string(),
+            visible_a.clone(),
+            visible_b.clone(),
+        ];
+        let expected = [full, "problem".to_string(), visible_a, visible_b];
+        for registered in [false, true] {
+            let alerts = ProblemAlerts::new();
+            let mut sent = Vec::new();
+            let now = Instant::now();
+            if registered {
+                alerts.finish_registration(true, |_| panic!("nothing is queued"));
+            }
+            for message in &messages {
+                alerts.report(message, now, |body| sent.push(body.to_owned()));
+            }
+            if !registered {
+                assert!(sent.is_empty());
+                alerts.finish_registration(true, |body| sent.push(body.to_owned()));
+            }
+            assert_eq!(sent, expected);
+        }
+    }
+
+    #[test]
+    fn startup_alerts_drain_once_after_success_and_seed_live_suppression() {
+        let alerts = ProblemAlerts::new();
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        for message in ["A", "A", "B"] {
+            alerts.report(message, now, |body| sent.push(body.to_owned()));
+        }
+        alerts.finish_registration(false, |body| sent.push(body.to_owned()));
+        assert!(sent.is_empty());
+        alerts.finish_registration(true, |body| sent.push(body.to_owned()));
+        alerts.finish_registration(true, |body| sent.push(body.to_owned()));
+        for message in ["A", "B"] {
+            alerts.report(message, now, |body| sent.push(body.to_owned()));
+        }
+        assert_eq!(sent, ["A", "B"]);
+    }
+
+    #[test]
+    fn startup_queue_keeps_the_newest_32_distinct_alerts() {
+        let alerts = ProblemAlerts::new();
+        let now = Instant::now();
+        for i in (0..32).chain([0, 32, 33]) {
+            alerts.report(&i.to_string(), now, |_| panic!("sent before registration"));
+        }
+        let mut sent = Vec::new();
+        alerts.finish_registration(true, |body| sent.push(body.parse::<u32>().unwrap()));
+        assert_eq!(sent, (2..34).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn live_repeats_do_not_extend_the_30_second_window() {
+        use std::time::Duration;
+        let alerts = ProblemAlerts::new();
+        alerts.finish_registration(true, |_| panic!("nothing is queued"));
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        for (body, millis) in [("A", 0), ("B", 1), ("A", 2), ("A", 29_999)] {
+            alerts.report(body, now + Duration::from_millis(millis), |body| {
+                sent.push(body.to_owned())
+            });
+        }
+        assert_eq!(sent, ["A", "B"]);
+        alerts.report("A", now + Duration::from_secs(30), |body| {
+            sent.push(body.to_owned())
+        });
+        assert_eq!(sent, ["A", "B", "A"]);
+    }
+
+    #[test]
+    fn live_overflow_evicts_the_oldest_active_attempt_not_the_resent_alert() {
+        use std::time::Duration;
+        let alerts = ProblemAlerts::new();
+        alerts.finish_registration(true, |_| panic!("nothing is queued"));
+        let now = Instant::now();
+        let later = now + Duration::from_secs(30);
+        alerts.report("A", now, |_| {});
+        alerts.report("B", now + Duration::from_secs(1), |_| {});
+        for i in 0..30 {
+            alerts.report(&i.to_string(), now + Duration::from_secs(2), |_| {});
+        }
+        let mut sent = Vec::new();
+        for body in ["1", "A", "new", "A", "B"] {
+            alerts.report(body, later, |body| sent.push(body.to_owned()));
+        }
+        assert_eq!(sent, ["A", "new", "B"]);
+    }
+
+    #[test]
+    fn recording_a_live_attempt_before_sending_allows_reentrant_reports() {
+        let alerts = ProblemAlerts::new();
+        alerts.finish_registration(true, |_| panic!("nothing is queued"));
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        alerts.report("A", now, |body| {
+            sent.push(body.to_owned());
+            alerts.report("A", now, |_| panic!("repeated an in-flight attempt"));
+            alerts.report("B", now, |body| sent.push(body.to_owned()));
+        });
+        assert_eq!(sent, ["A", "B"]);
     }
 
     #[test]
