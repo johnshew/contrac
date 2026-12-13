@@ -80,8 +80,8 @@ pub const MAX_ADDRESS_ROWS: usize = 8;
 /// probes scroll inside the same region instead of growing the window.
 pub const MIN_VISIBLE_ADDRESS_ROWS: usize = 4;
 /// One above each address row, one under the last, two around the log folder,
-/// and three around the two startup checkboxes.
-pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 6;
+/// one after the Show messages checkbox, and three around the startup checkboxes.
+pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 7;
 
 /// One probe address in the settings panel's list.
 #[derive(Debug, PartialEq, Clone, Copy, Default)]
@@ -125,6 +125,7 @@ pub struct SettingsLayout {
     pub change: Rect,
     /// What is wrong with the folder that was chosen.
     pub folder_hint: Rect,
+    pub incident_checkbox: Rect,
     pub startup_caption: Rect,
     pub startup_checkbox: Rect,
     pub tray_checkbox: Rect,
@@ -145,7 +146,6 @@ pub struct Layout {
     pub chart: Rect,
     pub incident_body: Rect,
     pub incident_capacity: usize,
-    pub messages: Rect,
     /// A one-pixel line separating the status line from what is above it.
     pub hairline: Rect,
     pub status: Rect,
@@ -156,7 +156,7 @@ pub struct Layout {
 #[derive(Clone, Copy)]
 pub enum PanelMode {
     Incidents,
-    Messages,
+    Hidden,
 }
 
 // Sizes in device-independent pixels (1/96 inch).
@@ -219,15 +219,13 @@ fn chart_offsets(dpi: u32) -> (i32, i32) {
 }
 
 pub fn chart_min_client_height(dpi: u32, mode: PanelMode) -> i32 {
+    let dpi = if dpi == 0 { 96 } else { dpi };
     let (top, below) = chart_offsets(dpi);
-    let rows = match mode {
-        PanelMode::Incidents => 1,
-        PanelMode::Messages => MAX_PANEL_ROWS as i32,
+    let panel = match mode {
+        PanelMode::Incidents => scale(GAP, dpi) + scale(ROW_HEIGHT, dpi).max(1),
+        PanelMode::Hidden => 0,
     };
-    top + below
-        + scale(GAP, dpi)
-        + scale(CHART_MIN_HEIGHT, dpi)
-        + rows * scale(ROW_HEIGHT, dpi).max(1)
+    top + below + scale(CHART_MIN_HEIGHT, dpi) + panel
 }
 
 /// Lays out the chart and its selected panel in physical pixels. The chart
@@ -244,7 +242,7 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
     let (mut y, below) = chart_offsets(dpi);
     let flexible = (client_height - y - below).max(0);
     let row_height = s(ROW_HEIGHT).max(1);
-    let (rows, messages_height, panel_gap) = match mode {
+    let (rows, panel_gap) = match mode {
         PanelMode::Incidents => {
             let gap = s(GAP).min(flexible);
             let room = flexible - gap;
@@ -254,20 +252,15 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
                 0
             }
             .min(MAX_PANEL_ROWS);
-            (rows, 0, gap)
+            (rows, gap)
         }
-        PanelMode::Messages => {
-            let messages = (MAX_PANEL_ROWS as i32 * row_height).min(flexible);
-            (0, messages, s(GAP).min(flexible - messages))
-        }
+        PanelMode::Hidden => (0, 0),
     };
     let body_height = rows as i32 * row_height;
-    let panel_height = body_height + messages_height;
-    let chart = Rect::new(margin, y, width, flexible - panel_height - panel_gap);
+    let chart = Rect::new(margin, y, width, flexible - body_height - panel_gap);
     y += chart.height + panel_gap;
     let incident_body = Rect::new(margin, y, width, body_height);
-    let messages = Rect::new(margin, y, width, messages_height);
-    y += body_height + messages_height + s(GAP);
+    y += body_height + s(GAP);
 
     let hairline = Rect::new(margin, y, width, 1);
     y += 1 + s(4);
@@ -283,7 +276,6 @@ pub fn layout(client_width: i32, client_height: i32, dpi: u32, mode: PanelMode) 
         chart,
         incident_body,
         incident_capacity: rows,
-        messages,
         hairline,
         status,
         loss,
@@ -346,7 +338,8 @@ fn top_row(
 /// rows, a rule above each and under the last; the field for a new address
 /// with "Add" beside it; a line for what is wrong with it; "Restore
 /// defaults"; the log folder's caption; its path with "Change" at the right,
-/// ruled above and below; a line for what is wrong with a chosen folder.
+/// ruled above and below; a line for what is wrong with a chosen folder;
+/// the Show messages checkbox, then the startup section.
 ///
 /// The rows share the height the rest does not need, between a minimum and
 /// their natural height. A client area shorter than
@@ -450,6 +443,10 @@ pub fn settings_layout(
     let folder_hint = Rect::new(left, y, width, s(HINT_HEIGHT));
     y += s(HINT_HEIGHT);
 
+    let incident_checkbox = Rect::new(left, y, width, s(TOGGLE_ROW_HEIGHT));
+    y += s(TOGGLE_ROW_HEIGHT);
+    rule_w(y, width);
+    y += 1;
     let startup_caption = Rect::new(left, y, width, s(CAPTION_HEIGHT));
     y += s(CAPTION_HEIGHT);
     rule_w(y, width);
@@ -481,6 +478,7 @@ pub fn settings_layout(
         folder,
         change,
         folder_hint,
+        incident_checkbox,
         startup_caption,
         startup_checkbox,
         tray_checkbox,
@@ -506,6 +504,8 @@ fn settings_fixed_heights(dpi: u32) -> (i32, i32) {
         + 1
         + s(4)
         + s(HINT_HEIGHT)
+        + s(TOGGLE_ROW_HEIGHT)
+        + 1
         + s(CAPTION_HEIGHT)
         + 1
         + s(TOGGLE_ROW_HEIGHT)
@@ -539,7 +539,6 @@ mod tests {
             layout.more,
             layout.chart,
             layout.incident_body,
-            layout.messages,
             layout.hairline,
             layout.status,
             layout.loss,
@@ -599,6 +598,7 @@ mod tests {
             panel.folder,
             panel.change,
             panel.folder_hint,
+            panel.incident_checkbox,
             panel.startup_caption,
             panel.startup_checkbox,
             panel.tray_checkbox,
@@ -620,14 +620,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tall_incident_viewport_has_the_same_height_as_messages() {
+    fn a_tall_incident_viewport_has_five_rows() {
         // A 640 by 480 window has roughly this client area at 96 DPI.
-        let messages = layout(624, 441, 96, PanelMode::Messages);
         let layout = layout(624, 441, 96, PanelMode::Incidents);
         assert_tidy(&layout, 624, 441);
         assert_eq!(layout.incident_body.height, 90);
-        assert_eq!(layout.incident_body.height, messages.messages.height);
-        assert_eq!(layout.incident_body, messages.messages);
+        assert_eq!(layout.incident_capacity, 5);
         assert_eq!(
             layout.incident_body.y - (layout.chart.y + layout.chart.height),
             6
@@ -727,17 +725,26 @@ mod tests {
         assert_eq!(row.address.x, 12);
         assert_eq!(row.state.x + row.state.width, row.remove.x);
         assert_eq!(row.remove.x + row.remove.width, 612);
-        // Two rules around the log folder and three around the startup toggles.
+        // Two rules around the log folder, one after the incident toggle and three around startup.
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            7
+            8
         );
         assert_eq!(panel.rules[2].y + 1, panel.folder.y);
         assert_eq!(panel.rules[3].y, panel.folder.y + panel.folder.height);
-        assert_eq!(panel.rules[4].y + 1, panel.startup_checkbox.y);
-        assert_eq!(panel.rules[5].y + 1, panel.tray_checkbox.y);
         assert_eq!(
-            panel.rules[6].y,
+            panel.incident_checkbox.y,
+            panel.folder_hint.y + panel.folder_hint.height
+        );
+        assert_eq!(
+            panel.rules[4].y,
+            panel.incident_checkbox.y + panel.incident_checkbox.height
+        );
+        assert_eq!(panel.startup_caption.y, panel.rules[4].y + 1);
+        assert_eq!(panel.rules[5].y + 1, panel.startup_checkbox.y);
+        assert_eq!(panel.rules[6].y + 1, panel.tray_checkbox.y);
+        assert_eq!(
+            panel.rules[7].y,
             panel.tray_checkbox.y + panel.tray_checkbox.height
         );
         assert_eq!(panel.change.x + panel.change.width, 612);
@@ -752,15 +759,16 @@ mod tests {
 
     #[test]
     fn the_settings_panel_with_four_addresses_fits_at_the_smallest_window() {
-        let panel = settings_layout(624, 441, 96, 4);
-        assert_rects_tidy(&all_settings(&panel), 624, 441);
+        let (width, height) = INITIAL_CLIENT_SIZE;
+        let panel = settings_layout(width, height, 96, 4);
+        assert_rects_tidy(&all_settings(&panel), width, height);
         assert_eq!(rows_in_use(&panel), 4);
         assert_eq!(
             panel.rules.iter().filter(|rule| rule.height == 1).count(),
-            10
+            11
         );
         assert_eq!(panel.field.y, panel.rules[4].y + 1 + 8);
-        assert!(settings_min_client_height(96, 4) <= 441);
+        assert!(settings_min_client_height(96, 4) < height);
     }
 
     #[test]
@@ -782,6 +790,10 @@ mod tests {
         let tall = settings_layout(624, 700, 96, 8);
         assert_rects_tidy(&all_settings(&tall), 624, 700);
         assert_eq!(tall.visible_rows, 8);
+        assert_eq!(
+            tall.rules.iter().filter(|rule| rule.height == 1).count(),
+            MAX_RULES
+        );
         assert_eq!(tall.probe_scrollbar, Rect::default());
         // More addresses than the panel lists are not laid out.
         assert_eq!(settings_layout(624, least, 96, 20), panel);
@@ -790,9 +802,9 @@ mod tests {
     #[test]
     fn address_rows_shrink_to_a_minimum_and_then_scroll() {
         let least = settings_min_client_height(96, 8);
-        assert_eq!(least, 344 + 4 * 24);
-        assert_eq!(settings_min_client_height(96, 1), 344 + 24);
-        assert_eq!(settings_min_client_height(0, 1), 344 + 24);
+        assert_eq!(least, 471);
+        assert_eq!(settings_min_client_height(96, 1), 399);
+        assert_eq!(settings_min_client_height(0, 1), 399);
         // At exactly the least height 4 rows fit without growing the window.
         let panel = settings_layout(624, least, 96, 4);
         assert_rects_tidy(&all_settings(&panel), 624, least);
@@ -927,37 +939,33 @@ mod tests {
     }
 
     #[test]
-    fn messages_keep_exactly_five_rows_even_in_short_windows() {
-        for (width, height, dpi, y, row_height) in [
-            (624, 441, 96, 314, 18),
-            (624, 250, 96, 123, 18),
-            (608, 386, 192, 133, 36),
-            (624, 250, 120, 88, 23),
-        ] {
-            let layout = layout(width, height, dpi, PanelMode::Messages);
-            assert_tidy(&layout, width, height);
-            let margin = scale(12, dpi);
+    fn hiding_incidents_gives_their_rows_and_gap_to_the_chart() {
+        for (width, height, dpi) in [(624, 441, 96), (624, 250, 96), (608, 386, 192)] {
+            let shown = layout(width, height, dpi, PanelMode::Incidents);
+            let hidden = layout(width, height, dpi, PanelMode::Hidden);
+            assert_tidy(&hidden, width, height);
+            assert_eq!(hidden.incident_capacity, 0);
+            assert_eq!(hidden.incident_body.height, 0);
             assert_eq!(
-                layout.messages,
-                Rect::new(margin, y, width - 2 * margin, 5 * row_height)
+                hidden.chart.height - shown.chart.height,
+                shown.incident_body.height + scale(GAP, dpi)
             );
             assert_eq!(
-                layout.messages.y - (layout.chart.y + layout.chart.height),
+                hidden.hairline.y - (hidden.chart.y + hidden.chart.height),
                 scale(GAP, dpi)
             );
-            assert_eq!(layout.incident_body.height, 0);
+            assert_eq!(hidden.hairline, shown.hairline);
+            assert_eq!(hidden.status, shown.status);
+            assert_eq!(hidden.loss, shown.loss);
         }
-        let clipped = layout(624, 100, 96, PanelMode::Messages);
-        assert_eq!(clipped.messages.height, 29);
-        assert_eq!(clipped.chart.height, 0);
     }
 
     #[test]
     fn chart_has_ninety_dips_at_both_native_client_minima() {
-        for (dpi, incidents, messages) in [(96, 185, 257), (192, 369, 513)] {
+        for (dpi, incidents, hidden) in [(96, 185, 161), (192, 369, 321)] {
             for (mode, minimum) in [
                 (PanelMode::Incidents, incidents),
-                (PanelMode::Messages, messages),
+                (PanelMode::Hidden, hidden),
             ] {
                 assert_eq!(chart_min_client_height(dpi, mode), minimum);
                 let at_min = layout(624, minimum, dpi, mode);
@@ -980,7 +988,7 @@ mod tests {
             (-5, -5, 96),
             (640, 60, 96),
         ] {
-            for mode in [PanelMode::Incidents, PanelMode::Messages] {
+            for mode in [PanelMode::Incidents, PanelMode::Hidden] {
                 let rects = all(&layout(width, height, dpi, mode));
                 for (index, rect) in rects.iter().enumerate() {
                     assert!(rect.width >= 0 && rect.height >= 0);

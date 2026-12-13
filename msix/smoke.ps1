@@ -171,22 +171,46 @@ if ($HiddenDesktop) {
 }
 $process = $null
 $previousDpiContext = [IntPtr]::Zero
-# What the app has saved, read without changing it: the probe addresses and the log
-# folder, or nothing for either that has no value. This check must leave both alone.
+$settingsKey = 'SOFTWARE\Vivitap\Contrac'
+# Show messages is exercised below; preserve its original type, data or absence.
 $readSaved = {
-    $values = Get-ItemProperty -LiteralPath 'HKCU:\SOFTWARE\Vivitap\Contrac' -ErrorAction SilentlyContinue
-    $providers = if ($values -and $values.PSObject.Properties['Providers']) { @($values.Providers) } else { $null }
-    $folder = if ($values -and $values.PSObject.Properties['LogFolder']) { [string]$values.LogFolder } else { $null }
-    [pscustomobject]@{ Providers = $providers; LogFolder = $folder }
+    $saved = [pscustomobject]@{ Providers = $null; LogFolder = $null; ShowMessages = $null; ShowMessagesKind = $null }
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($settingsKey)
+    if ($key) {
+        try {
+            $saved.Providers = $key.GetValue('Providers')
+            $saved.LogFolder = $key.GetValue('LogFolder')
+            if ($key.GetValueNames() -contains 'ShowMessages') {
+                $saved.ShowMessages = $key.GetValue('ShowMessages', $null, 'DoNotExpandEnvironmentNames')
+                $saved.ShowMessagesKind = $key.GetValueKind('ShowMessages')
+            }
+        } finally { $key.Dispose() }
+    }
+    $saved
+}
+$restoreIncidentSetting = { param($saved)
+    if ($null -eq $saved.ShowMessagesKind) {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($settingsKey, $true)
+        if ($key) {
+            try { $key.DeleteValue('ShowMessages', $false) } finally { $key.Dispose() }
+        }
+    } else {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($settingsKey)
+        try {
+            $key.SetValue('ShowMessages', $saved.ShowMessages, $saved.ShowMessagesKind)
+        } finally { $key.Dispose() }
+    }
 }
 $describeSaved = { param($saved)
     $providers = if ($null -eq $saved.Providers) { '(none)' } else { $saved.Providers -join ',' }
     "$providers|$($saved.LogFolder)"
 }
-$savedBefore = & $readSaved
+$savedBefore = $null
+$toggledIncidentLog = $false
 $previousShowWindow = $env:CONTRAC_SHOW_WINDOW
 $env:CONTRAC_SHOW_WINDOW = '1'
 try {
+    $savedBefore = & $readSaved
     $process = if ($ApplicationUserModelId) {
         Get-Process -Id ([ContracSmoke.Native]::Activate($ApplicationUserModelId))
     } else {
@@ -226,36 +250,23 @@ try {
     $controls = @([ContracSmoke.Native]::Children($window) | ForEach-Object {
         [pscustomobject]@{ Handle = $_; Class = [ContracSmoke.Native]::Class($_); Text = [ContracSmoke.Native]::Text($_) }
     })
-    $log = @($controls | Where-Object { $_.Class -eq 'Edit' -and $_.Text -match 'Starting' })
-    if ($log.Count -ne 1 -or $log[0].Text -notmatch 'Running') { throw 'Startup log did not reach Running.' }
-    if ($ExpectedReleaseVersion -and $log[0].Text -notmatch ('(?m)^Starting Contrac release ' + [regex]::Escape($ExpectedReleaseVersion) + '\r?$')) {
-        throw 'Startup log did not report the installed release version.'
+    if (@($controls | Where-Object { $_.Class -eq 'Edit' }).Count -ne 1) {
+        throw 'Expected only the Settings address EDIT control, with no alternate log.'
     }
-    if ($log[0].Text -match 'Registry (loading|saving) issue') { throw 'Startup reported a registry error.' }
     $visible = { param($control) [ContracSmoke.Native]::IsWindowVisible($control.Handle) }
-    $incidentPane = @($controls | Where-Object { $_.Class -eq 'Static' -and (& $visible $_) -and
-            $_.Text -cmatch '\AStarted on ' })
+    $incidentPane = @($controls | Where-Object { $_.Class -eq 'Static' -and
+            ([ContracSmoke.Native]::GetWindowLongW($_.Handle, -16) -band 0x10000) })
     if ($incidentPane.Count -ne 1) {
-        throw 'Missing one visible incident pane.'
+        throw 'Expected one messages list with WS_TABSTOP.'
     }
-    $startupRows = $incidentPane[0].Text
-    $incidentFields = [regex]::Match($startupRows,
-        '\AStarted on \S[^\r\n]*[^\S\r\n]+\S[^\r\n]*\r\nContrac version: (\S[^\r\n]*)\z')
-    if (-not $incidentFields.Success) {
-        throw 'Missing the two visible incident startup rows with their start date, time and version.'
+    $incidentInitiallyVisible = & $visible $incidentPane[0]
+    if (-not $ApplicationUserModelId) {
+        $savedHidden = $savedBefore.ShowMessagesKind -eq 'DWord' -and $savedBefore.ShowMessages -eq 0
+        if ($incidentInitiallyVisible -eq $savedHidden) {
+            throw 'Messages visibility at startup did not match ShowMessages.'
+        }
     }
-    $incidentVersion = $incidentFields.Groups[1].Value
-    $startupLine = ($log[0].Text -split '\r?\n')[0]
-    $expectedIncidentVersion = switch -CaseSensitive -Regex ($startupLine) {
-        '^Starting Contrac release (\d+\.\d+\.\d+\.\d+)$' { $Matches[1]; break }
-        '^Starting Contrac (\S+) \(unpackaged\)$' { $Matches[1]; break }
-        '^Starting Contrac \(release unavailable: (.+)\)$' { "unavailable: $($Matches[1])"; break }
-        default { throw 'Unexpected startup version wording.' }
-    }
-    if ($incidentVersion -cne $expectedIncidentVersion) { throw 'Incident pane and startup line report different versions.' }
     $visibleScrollbars = { @($controls | Where-Object { $_.Class -eq 'ScrollBar' -and (& $visible $_) }) }
-    $incidentStyle = [ContracSmoke.Native]::GetWindowLongW($incidentPane[0].Handle, -16)
-    if (($incidentStyle -band 0x10000) -eq 0) { throw 'The incident pane is not a tab stop.' }
     $assertIncidents = {
         if (@(& $visibleScrollbars).Count -ne 0) {
             throw 'Chart view has a visible native scrollbar control.'
@@ -263,14 +274,13 @@ try {
         if (-not (& $visible $incidentPane[0]) -or
             [ContracSmoke.Native]::Text($incidentPane[0].Handle) -cne $startupRows -or
             [ContracSmoke.Native]::GetWindowLongW($incidentPane[0].Handle, -16) -ne $incidentStyle) {
-            throw 'The same incident pane, startup rows and style should be visible.'
+            throw 'The same messages list, startup rows and style should be visible.'
         }
     }
-    & $assertIncidents
     $buttons = @{}
     $chartButtons = @('1m', '10m', '1h', '24h', 'auto', '50', '100', '250', '1000', 'More actions')
     # "Restore defaults" is only on show when the list is not the defaults.
-    $panelButtons = @('Back to the chart', 'Add', 'Change')
+    $panelButtons = @('Back to the chart', 'Add', 'Change', 'Show messages')
     foreach ($label in ($chartButtons + $panelButtons + 'Restore defaults')) {
         $found = @($controls | Where-Object { $_.Class -eq 'Button' -and $_.Text -ceq $label })
         if ($found.Count -ne 1) { throw "Missing control: $label" }
@@ -292,9 +302,7 @@ try {
     # Everything the chart view shows, which the settings panel takes the place of.
     $chartView = @($chartButtons | ForEach-Object { $buttons[$_] }) + $unit[0] + $chart[0] + $status[0] + $loss[0] + $incidentPane[0]
 
-    # The settings panel: opened with its menu command (230), which changes nothing by
-    # itself. Nothing is typed, and nothing pressed except the way back, so no setting
-    # is written; that is checked once the app has exited.
+    # The settings panel is opened with its menu command (230).
     $removeButtons = { @($controls | Where-Object { $_.Class -eq 'Button' -and (& $visible $_) -and
                 [ContracSmoke.Native]::Text($_.Handle) -cmatch '\ARemove \S+\z' }) }
     $visibleEdits = { @($controls | Where-Object { $_.Class -eq 'Edit' -and (& $visible $_) }) }
@@ -314,10 +322,24 @@ try {
         while ($timer.ElapsedMilliseconds -lt 5000) { if (& $condition) { return $true }; Start-Sleep -Milliseconds 50 }
         return $false
     }
-    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]230, [IntPtr]::Zero)) { throw 'Could not open Settings.' }
-    if (-not (& $waitFor { -not (& $visible $chart[0]) })) { throw 'Settings did not replace the chart.' }
-    # The app swaps the controls one at a time.
-    if (-not (& $waitFor { & $visible $buttons['Change'] })) { throw 'Settings did not open.' }
+    $incidentToggle = $buttons['Show messages']
+    if (([ContracSmoke.Native]::GetWindowLongW($incidentToggle.Handle, -16) -band 0x10000) -eq 0) {
+        throw 'Show messages is not a tab stop.'
+    }
+    $openSettings = {
+        if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]230, [IntPtr]::Zero)) { throw 'Could not open Settings.' }
+        if (-not (& $waitFor { (& $visible $incidentToggle) -and -not (& $visible $chart[0]) })) {
+            throw 'Settings did not replace the chart.'
+        }
+    }
+    $clickIncidentToggle = {
+        $command = [IntPtr][ContracSmoke.Native]::GetDlgCtrlID($incidentToggle.Handle)
+        if ($command -eq [IntPtr]::Zero -or
+            -not [ContracSmoke.Native]::PostMessage($window, 0x111, $command, $incidentToggle.Handle)) {
+            throw 'Could not click Show messages.'
+        }
+    }
+    & $openSettings
     foreach ($control in $chartView) {
         if (& $visible $control) { throw "Still shown behind Settings: $($control.Class) '$($control.Text)'" }
     }
@@ -362,21 +384,37 @@ try {
         [ContracSmoke.Native]::IsWindowEnabled($buttons['Add'].Handle) -ne $canAdd) {
         throw 'The field for a new address and Add are usable exactly when the list has fewer than eight.'
     }
-    # The way back's own command, as a click or the keyboard would send it.
-    $back = $buttons['Back to the chart']
-    $backCommand = [IntPtr][ContracSmoke.Native]::GetDlgCtrlID($back.Handle)
-    if ($backCommand -eq [IntPtr]::Zero -or
-        -not [ContracSmoke.Native]::PostMessage($window, 0x111, $backCommand, $back.Handle)) {
-        throw 'Could not go back from Settings.'
+    $closeSettings = {
+        $back = $buttons['Back to the chart']
+        $backCommand = [IntPtr][ContracSmoke.Native]::GetDlgCtrlID($back.Handle)
+        if ($backCommand -eq [IntPtr]::Zero -or
+            -not [ContracSmoke.Native]::PostMessage($window, 0x111, $backCommand, $back.Handle)) {
+            throw 'Could not go back from Settings.'
+        }
+        if (-not (& $waitFor { (& $visible $chart[0]) -and -not (& $visible $incidentToggle) })) {
+            throw 'Going back did not bring the chart back.'
+        }
     }
-    if (-not (& $waitFor { & $visible $chart[0] })) { throw 'Going back did not bring the chart back.' }
+    if (-not $incidentInitiallyVisible) {
+        $toggledIncidentLog = $true
+        & $clickIncidentToggle
+    }
+    & $closeSettings
     if (-not (& $waitFor { @(& $visibleEdits).Count -eq 0 -and @(& $removeButtons).Count -eq 0 -and
-                -not (& $visible $back) -and -not (& $visible $buttons['Change']) -and (& $visible $loss[0]) })) {
+                -not (& $visible $buttons['Back to the chart']) -and -not (& $visible $buttons['Change']) -and (& $visible $loss[0]) })) {
         throw 'Settings controls stayed on show after going back.'
     }
     foreach ($control in $chartView) {
         if (-not (& $visible $control)) { throw "Not shown again after Settings: $($control.Class) '$($control.Text)'" }
     }
+    $startupRows = [ContracSmoke.Native]::Text($incidentPane[0].Handle)
+    if ($startupRows -cnotmatch '\AStarted on \S[^\r\n]*[^\S\r\n]+\S[^\r\n]*\r\nContrac version: \S[^\r\n]*\z') {
+        throw 'Missing the two startup messages with their start date, time and version.'
+    }
+    if ($ExpectedReleaseVersion -and ($startupRows -split '\r\n')[1] -cne "Contrac version: $ExpectedReleaseVersion") {
+        throw 'The messages list did not report the installed release version.'
+    }
+    $incidentStyle = [ContracSmoke.Native]::GetWindowLongW($incidentPane[0].Handle, -16)
     & $assertIncidents
     foreach ($control in ($panelAlways + $buttons['Restore defaults'])) {
         if (& $visible $control) { throw "Settings control stayed on show: $($control.Text)" }
@@ -393,17 +431,47 @@ try {
             throw 'The active panel overlaps the chart or status line, or has no height.'
         }
     }
-    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not open Messages.' }
-    if (-not (& $waitFor { (& $visible $log[0]) -and -not (& $visible $incidentPane[0]) })) {
-        throw 'Messages did not replace the incident pane.'
+    & $assertBelowChart $incidentPane[0]
+    $measure = { param($control)
+        $rect = New-Object ContracSmoke.Native+Rectangle
+        if (-not [ContracSmoke.Native]::GetWindowRect($control.Handle, [ref]$rect)) {
+            throw "Cannot measure $($control.Class) '$($control.Text)'."
+        }
+        $rect
     }
-    & $assertBelowChart $log[0]
-    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) { throw 'Could not close Messages.' }
-    if (-not (& $waitFor { -not (& $visible $log[0]) -and (& $visible $incidentPane[0]) })) {
-        throw 'Closing Messages did not restore the incident pane.'
+    $shownChart = & $measure $chart[0]
+    $shownStatus = & $measure $status[0]
+    & $openSettings
+    $toggledIncidentLog = $true
+    & $clickIncidentToggle
+    & $closeSettings
+    if ((& $visible $incidentPane[0]) -or @(& $visibleEdits).Count -ne 0) {
+        throw 'Unchecking Show messages did not hide the list without a replacement EDIT.'
     }
+    $hiddenChart = & $measure $chart[0]
+    $hiddenStatus = & $measure $status[0]
+    if ($hiddenChart.Top -ne $shownChart.Top -or $hiddenChart.Bottom -le $shownChart.Bottom) {
+        throw 'The chart did not grow downward when messages were hidden.'
+    }
+    if (-not (& $visible $status[0]) -or -not $hiddenStatus.Equals($shownStatus) -or
+        [ContracSmoke.Native]::Text($status[0].Handle) -cnotmatch $statusPattern) {
+        throw 'Hiding messages disrupted the status line.'
+    }
+    if (-not $ApplicationUserModelId) {
+        $hiddenSetting = & $readSaved
+        if ($hiddenSetting.ShowMessagesKind -ne 'DWord' -or $hiddenSetting.ShowMessages -ne 0) {
+            throw 'Hiding messages did not save ShowMessages as DWORD 0.'
+        }
+    }
+    & $openSettings
+    & $clickIncidentToggle
+    & $closeSettings
     & $assertIncidents
     & $assertBelowChart $incidentPane[0]
+    if (@(& $visibleEdits).Count -ne 0) { throw 'An EDIT is visible after restoring the messages list.' }
+    if (-not (& $measure $chart[0]).Equals($shownChart)) {
+        throw 'Restoring messages did not return the chart to its previous size.'
+    }
     $rectangle = New-Object ContracSmoke.Native+Rectangle
     if (-not [ContracSmoke.Native]::GetWindowRect($window, [ref]$rectangle)) { throw 'Cannot measure window.' }
     if ($PSBoundParameters.ContainsKey('WindowWidth')) {
@@ -413,8 +481,6 @@ try {
     }
     if ($ObserveSeconds -gt 0) {
         if ($process.WaitForExit($ObserveSeconds * 1000)) { throw 'Application exited during the sampling observation.' }
-        $observedLog = [ContracSmoke.Native]::Text($log[0].Handle)
-        if ($observedLog -match 'Registry (loading|saving) issue') { throw 'Observation reported a registry error.' }
     }
     $observedStatus = [ContracSmoke.Native]::Text($status[0].Handle)
     if ($observedStatus -cnotmatch $statusPattern) { throw "Unexpected status line: $observedStatus" }
@@ -489,6 +555,13 @@ try {
     if ($restoredStatus -cnotmatch $statusPattern) { throw "Unexpected status line after restoring: $restoredStatus" }
     }
 
+    # Packaged settings are virtualized; use the app to restore a previously hidden pane.
+    if ($ApplicationUserModelId -and -not $incidentInitiallyVisible) {
+        & $openSettings
+        & $clickIncidentToggle
+        & $closeSettings
+        if (& $visible $incidentPane[0]) { throw 'Could not restore Show messages for the packaged app.' }
+    }
     # WM_CLOSE: what the title bar's close button and Alt+F4 send.
     if (-not [ContracSmoke.Native]::PostMessage($window, 16, [IntPtr]::Zero, [IntPtr]::Zero)) {
         throw 'Could not ask the window to close.'
@@ -500,6 +573,9 @@ try {
     $savedAfter = & $readSaved
     if ((& $describeSaved $savedBefore) -cne (& $describeSaved $savedAfter)) {
         throw "The check changed the saved settings: '$(& $describeSaved $savedBefore)' became '$(& $describeSaved $savedAfter)'."
+    }
+    if (-not $ApplicationUserModelId -and $null -ne $savedAfter.ShowMessagesKind) {
+        throw 'Re-checking Show messages did not clear the saved value.'
     }
     [ordered]@{
         architecture = $Architecture
@@ -513,7 +589,7 @@ try {
         dpiAwareness = @('Unaware', 'SystemAware', 'PerMonitorAware')[$dpiAwareness]
         restoredScreenshotSha256 = if ($TrayRestore) { (Get-FileHash -LiteralPath (Join-Path $outputDirectory 'window-restored.png') -Algorithm SHA256).Hash } else { $null }
         hiddenDesktop = [bool]$HiddenDesktop
-        checks = @(@('visible window', 'launch does not take focus', 'startup Running', 'no registry startup error', 'expected controls', 'settings panel takes the window and gives it back', 'saved settings unchanged', 'status line text', 'window capture', 'chart not blank', $trayCheck, 'Close exits successfully') |
+        checks = @(@('visible window', 'launch does not take focus', 'startup messages', 'expected controls', 'settings panel takes the window and gives it back', 'messages hide and return', 'saved probes and log folder unchanged', 'status line text', 'window capture', 'chart not blank', $trayCheck, 'Close exits successfully') |
             Where-Object { ($checkFocus -or $_ -ne 'launch does not take focus') -and ($TrayRestore -or $_ -ne $trayCheck) })
         notVerified = @(@('clean machine', 'packaged identity', 'settings persistence', 'live sampling', 'outage recovery', $trayCheck, 'tray icon and notifications', 'log export', 'upgrade', 'accessibility', 'Store screenshot readiness') |
             Where-Object { -not $TrayRestore -or $_ -ne $trayCheck })
@@ -528,9 +604,18 @@ try {
     if ($previousDpiContext -ne [IntPtr]::Zero) {
         $null = [ContracSmoke.Native]::SetThreadDpiAwarenessContext($previousDpiContext)
     }
-    if ($process) {
-        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
-        $process.Dispose()
+    try {
+        if ($process) {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
+    } finally {
+        try {
+            if ($toggledIncidentLog -and -not $ApplicationUserModelId) {
+                & $restoreIncidentSetting $savedBefore
+            }
+        } finally {
+            if ($ownDesktop -ne [IntPtr]::Zero) { [ContracSmoke.Native]::LeaveDesktop($previousDesktop, $ownDesktop) }
+        }
     }
-    if ($ownDesktop -ne [IntPtr]::Zero) { [ContracSmoke.Native]::LeaveDesktop($previousDesktop, $ownDesktop) }
 }

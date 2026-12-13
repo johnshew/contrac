@@ -44,15 +44,15 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
+use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcess, SetProcessWorkingSetSize,
 };
 use windows::Win32::UI::Controls::{
-    DRAWITEMSTRUCT, EM_GETLINECOUNT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT,
-    ODS_SELECTED, SetScrollInfo, ShowScrollBar, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS,
-    TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-    WM_MOUSELEAVE,
+    DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
+    SetScrollInfo, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH,
+    TTM_UPDATETIPTEXTW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW, WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
@@ -167,7 +167,7 @@ const ID_ADD: usize = 234;
 const ID_STARTUP_TOGGLE: usize = 235;
 const ID_TRAY_TOGGLE: usize = 236;
 const ID_RESET_SETTINGS: usize = 237;
-const ID_MESSAGES: usize = 238;
+const ID_INCIDENT_TOGGLE: usize = 239;
 /// The field a new address is typed into.
 const ID_FIELD: usize = 241;
 /// One per address row: takes that address off the list.
@@ -178,7 +178,6 @@ const MENU_EXPORT: usize = 1;
 const MENU_OPEN_LOGS: usize = 2;
 const MENU_RESET: usize = 3;
 const MENU_SETTINGS: usize = 4;
-const MENU_MESSAGES: usize = 5;
 
 /// What the "more actions" button shows. Its window text is words, for
 /// screen readers; the glyph is only drawn.
@@ -228,7 +227,6 @@ struct Controls {
     unit: HWND,
     chart: HWND,
     outages: HWND,
-    log: HWND,
     // The settings panel.
     back: HWND,
     title: HWND,
@@ -249,6 +247,7 @@ struct Controls {
     change: HWND,
     /// What is wrong with the folder that was chosen.
     folder_hint: HWND,
+    incident_checkbox: HWND,
     startup_caption: HWND,
     startup_checkbox: HWND,
     tray_checkbox: HWND,
@@ -269,6 +268,7 @@ impl Controls {
             self.add,
             self.restore,
             self.change,
+            self.incident_checkbox,
             self.startup_checkbox,
             self.tray_checkbox,
         ];
@@ -482,6 +482,18 @@ fn incident_dialog_code(keydown: Option<WPARAM>) -> LRESULT {
     LRESULT((DLGC_WANTARROWS | if wants_key { DLGC_WANTMESSAGE } else { 0 }) as isize)
 }
 
+fn incident_panel_mode(shown: bool) -> PanelMode {
+    if shown {
+        PanelMode::Incidents
+    } else {
+        PanelMode::Hidden
+    }
+}
+
+fn incident_pane_visible(settings_shown: bool, capacity: usize) -> bool {
+    !settings_shown && capacity > 0
+}
+
 fn incident_focus_redirect(pane: HWND, active: HWND, remembered: HWND) -> (bool, bool) {
     (active == pane, active == pane || remembered == pane)
 }
@@ -633,8 +645,6 @@ struct State {
     tracking_mouse: bool,
     renderer: Option<ChartRenderer>,
     render_failed: bool,
-    log_text: String,
-    messages_shown: bool,
     incident_position: IncidentPosition,
     incident_startup: [String; INCIDENT_STARTUP_ROWS],
     rows: Vec<IncidentRow>,
@@ -651,6 +661,9 @@ struct Shell {
     /// The child that had the keyboard focus when the window was last
     /// deactivated. Only dialogs restore it on their own.
     last_focus: Cell<HWND>,
+    show_incident_log: Cell<bool>,
+    /// `None` once the tray icon is registered.
+    pending_problem_alerts: RefCell<Option<Vec<String>>>,
     panic_reported: Cell<bool>,
     // Read while drawing, when `state` may be borrowed further up the stack.
     dark: Cell<bool>,
@@ -704,6 +717,23 @@ fn shell() -> Option<Rc<Shell>> {
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn debug_line(message: &str) {
+    let text = wide(&format!("{message}\r\n"));
+    // SAFETY: `text` is a NUL-terminated UTF-16 buffer live for the call.
+    unsafe { OutputDebugStringW(PCWSTR(text.as_ptr())) };
+}
+
+fn tray_problem_title(message: &str) -> &str {
+    let mut remaining = 63;
+    for (index, ch) in message.char_indices() {
+        if ch == '\0' || ch.len_utf16() > remaining {
+            return &message[..index];
+        }
+        remaining -= ch.len_utf16();
+    }
+    message
 }
 
 fn low_word(value: usize) -> u32 {
@@ -956,19 +986,10 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         0,
     )?;
     let outages = label("", SS_NOTIFY | WS_TABSTOP.0)?;
-    // No WS_TABSTOP: it is reference text, reachable with the mouse to copy from.
-    let log = create_child(
-        main,
-        instance,
-        w!("EDIT"),
-        "",
-        (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
-        0,
-    )?;
 
     // The settings panel, again in Tab order: the way back, the field for a
     // new address and its button, the rows' buttons from the top, "Restore
-    // defaults", "Change". Each is its own group, so Tab reaches every one.
+    // defaults", "Change", then the checkboxes. Each is its own tab stop.
     let back = button(BACK_NAME, stop, ID_BACK)?;
     // No border style: the main window draws the outline, in the theme.
     let field = create_child(
@@ -996,6 +1017,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     }
     let restore = button("Restore defaults", stop, ID_RESTORE)?;
     let change = button("Change", stop, ID_CHANGE)?;
+    let incident_checkbox = button("Show messages", stop, ID_INCIDENT_TOGGLE)?;
     let startup_checkbox = button("Start with Windows", stop, ID_STARTUP_TOGGLE)?;
     let tray_checkbox = button("Start in system tray", stop, ID_TRAY_TOGGLE)?;
     let reset_settings = button("Reset settings", stop, ID_RESET_SETTINGS)?;
@@ -1067,7 +1089,6 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         unit,
         chart,
         outages,
-        log,
         back,
         title,
         reset_settings,
@@ -1084,6 +1105,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
         folder,
         change,
         folder_hint,
+        incident_checkbox,
         startup_caption,
         startup_checkbox,
         tray_checkbox,
@@ -1176,34 +1198,14 @@ fn folder_is_writable(folder: &Path) -> bool {
     made
 }
 
-/// One line of a popup menu.
-enum MenuEntry {
-    Item {
-        id: usize,
-        text: &'static str,
-        checked: bool,
-    },
-    Separator,
-}
-
-fn build_menu(entries: &[MenuEntry]) -> Option<HMENU> {
+fn build_menu(entries: &[(usize, &str)]) -> Option<HMENU> {
     // SAFETY: `CreatePopupMenu` returns an owned HMENU; each `text` buffer is
     // NUL-terminated and live for its `AppendMenuW` call.
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        for entry in entries {
-            let _ = match entry {
-                MenuEntry::Item { id, text, checked } => {
-                    let text = wide(text);
-                    let flags = if *checked {
-                        MF_STRING | MF_CHECKED
-                    } else {
-                        MF_STRING
-                    };
-                    AppendMenuW(menu, flags, *id, PCWSTR(text.as_ptr()))
-                }
-                MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
-            };
+        for &(id, text) in entries {
+            let text = wide(text);
+            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(text.as_ptr()));
         }
         Some(menu)
     }
@@ -1268,38 +1270,35 @@ impl Shell {
 
     // ----- text ---------------------------------------------------------
 
-    /// Adds a line to the messages. A problem also brings the messages into
-    /// view, since nothing else would show that something went wrong.
     fn app_log_write(&self, message: &str, problem: bool) {
-        let text = self.with_state(|state| {
-            state
-                .log_text
-                .push_str(&utils::log_entry(Local::now(), message));
-            wide(&state.log_text)
-        });
-        if let Some(text) = text {
-            // SAFETY: `text` is a NUL-terminated UTF-16 buffer alive for `SetWindowTextW`.
-            unsafe {
-                let _ = SetWindowTextW(self.controls.log, PCWSTR(text.as_ptr()));
-            }
-            self.scroll_log_to_end();
-        }
+        let entry = utils::log_entry(Local::now(), message);
+        debug_line(entry.trim_start_matches("\r\n"));
         if problem {
-            self.show_messages(true);
+            let title = tray_problem_title(message);
+            if let Some(pending) = self.pending_problem_alerts.borrow_mut().as_mut() {
+                if !pending.iter().any(|queued| queued == title) {
+                    pending.push(title.to_owned());
+                }
+                return;
+            }
+            self.notify_problem(title);
         }
     }
 
-    fn scroll_log_to_end(&self) {
-        let log = self.controls.log;
-        let dpi = self.dpi();
-        // SAFETY: `log` is a valid multiline EDIT control owned by `self`.
-        unsafe {
-            // The scroll bar cannot follow the theme, so it is only there
-            // when there is more text than room.
-            let lines = SendMessageW(log, EM_GETLINECOUNT, None, None).0 as i32;
-            let needed = lines * ui_layout::scale(TEXT_FONT_DIPS + 4, dpi) > client_size(log).1;
-            let _ = ShowScrollBar(log, SB_VERT, needed);
-            SendMessageW(log, WM_VSCROLL, Some(WPARAM(SB_BOTTOM.0 as usize)), None);
+    fn notify_problem(&self, title: &str) {
+        if !self.tray.notify(title) {
+            debug_line(&format!("Could not show the tray notification: {title}"));
+        }
+    }
+
+    fn register_tray(&self) {
+        if !self.tray.add() {
+            debug_line("Could not register the tray icon; will retry when the taskbar is created.");
+            return;
+        }
+        let pending = self.pending_problem_alerts.take();
+        for title in pending.into_iter().flatten() {
+            self.notify_problem(&title);
         }
     }
 
@@ -1338,28 +1337,19 @@ impl Shell {
         self.layout_window(false);
     }
 
-    fn measure_chart_layout(
-        &self,
-        width: i32,
-        height: i32,
-    ) -> Option<(u32, bool, ui_layout::Layout)> {
-        let (dpi, messages) = self.with_state(|state| (state.dpi, state.messages_shown))?;
-        let mode = if messages {
-            PanelMode::Messages
-        } else {
-            PanelMode::Incidents
-        };
-        Some((dpi, messages, ui_layout::layout(width, height, dpi, mode)))
+    fn measure_chart_layout(&self, width: i32, height: i32) -> Option<(u32, ui_layout::Layout)> {
+        let dpi = self.with_state(|state| state.dpi)?;
+        let mode = incident_panel_mode(self.show_incident_log.get());
+        Some((dpi, ui_layout::layout(width, height, dpi, mode)))
     }
 
     fn layout_window(&self, resized: bool) {
         let (width, height) = client_size(self.controls.main);
-        let Some((dpi, messages, layout)) = self.measure_chart_layout(width, height) else {
+        let Some((dpi, layout)) = self.measure_chart_layout(width, height) else {
             return;
         };
         let settings = self.settings_shown.get();
-        let incidents = !settings && !messages;
-        let incident_visible = incidents && layout.incident_capacity > 0;
+        let incident_visible = incident_pane_visible(settings, layout.incident_capacity);
         self.chart_layout.set(Some(layout));
         self.hairline.set(layout.hairline);
         let controls = &self.controls;
@@ -1374,9 +1364,6 @@ impl Shell {
             self.leave_incidents();
             show(controls.outages, false);
         }
-        if settings || !messages {
-            show(controls.log, false);
-        }
         for (control, rect) in controls.ranges.iter().zip(layout.ranges.iter()) {
             place(*control, rect);
         }
@@ -1387,7 +1374,6 @@ impl Shell {
         place(controls.more, &layout.more);
         place(controls.chart, &layout.chart);
         place(controls.outages, &layout.incident_body);
-        place(controls.log, &layout.messages);
         place(controls.status, &layout.status);
         place(controls.loss, &layout.loss);
 
@@ -1426,6 +1412,7 @@ impl Shell {
         place(controls.folder, &panel.folder);
         place(controls.change, &panel.change);
         place(controls.folder_hint, &panel.folder_hint);
+        place(controls.incident_checkbox, &panel.incident_checkbox);
         place(controls.startup_caption, &panel.startup_caption);
         place(controls.startup_checkbox, &panel.startup_checkbox);
         place(controls.tray_checkbox, &panel.tray_checkbox);
@@ -1447,7 +1434,6 @@ impl Shell {
         }
         self.update_incidents(Local::now(), layout, resized);
         show(controls.outages, incident_visible);
-        show(controls.log, !settings && messages);
         let always = [
             controls.back,
             controls.title,
@@ -1460,6 +1446,7 @@ impl Shell {
             controls.folder,
             controls.change,
             controls.folder_hint,
+            controls.incident_checkbox,
             controls.startup_caption,
             controls.startup_checkbox,
             controls.tray_checkbox,
@@ -1484,9 +1471,6 @@ impl Shell {
         }
         // Only when there is something to restore.
         show(controls.restore, settings && !at_defaults);
-        if messages && !settings {
-            self.scroll_log_to_end();
-        }
         // One full repaint after everything has moved: the gaps between
         // controls are erased and every control redraws at its new place.
         self.redraw_all();
@@ -1504,42 +1488,17 @@ impl Shell {
         }
     }
 
-    fn show_messages(&self, shown: bool) {
-        let changed =
-            self.with_state(|state| std::mem::replace(&mut state.messages_shown, shown) != shown);
-        if changed == Some(true) {
-            if shown {
-                self.leave_incidents();
-                self.fit_active_panel();
-            }
-            self.layout();
-        }
-    }
-
-    fn toggle_messages(&self) {
-        if let Some(shown) = self.with_state(|state| state.messages_shown) {
-            self.show_messages(!shown);
-        }
-    }
-
     fn apply_fonts(&self, fonts: Fonts) {
         self.fonts.set(fonts);
-        // Only the edit controls draw their own text. An address is typed
-        // in the face the list shows addresses in.
-        let edits = [
-            (self.controls.log, fonts.text),
-            (self.controls.field, fonts.mono),
-        ];
-        for (edit, font) in edits.iter() {
-            // SAFETY: `font` is an owned HFONT kept alive in `self.fonts` until replaced.
-            unsafe {
-                SendMessageW(
-                    *edit,
-                    WM_SETFONT,
-                    Some(WPARAM(font.0 as usize)),
-                    Some(LPARAM(1)),
-                );
-            }
+        // An address is typed in the face the list shows addresses in.
+        // SAFETY: `fonts.mono` is an owned HFONT kept alive in `self.fonts` until replaced.
+        unsafe {
+            SendMessageW(
+                self.controls.field,
+                WM_SETFONT,
+                Some(WPARAM(fonts.mono.0 as usize)),
+                Some(LPARAM(1)),
+            );
         }
     }
 
@@ -1832,8 +1791,13 @@ impl Shell {
                     theme.text,
                     DT_LEFT | DT_END_ELLIPSIS,
                 );
-            } else if hwnd == controls.startup_checkbox || hwnd == controls.tray_checkbox {
-                let checked = if hwnd == controls.startup_checkbox {
+            } else if hwnd == controls.incident_checkbox
+                || hwnd == controls.startup_checkbox
+                || hwnd == controls.tray_checkbox
+            {
+                let checked = if hwnd == controls.incident_checkbox {
+                    self.show_incident_log.get()
+                } else if hwnd == controls.startup_checkbox {
                     self.with_state(|state| state.startup_state.is_enabled()) == Some(true)
                 } else {
                     self.with_state(|state| state.start_minimized) == Some(true)
@@ -1989,15 +1953,14 @@ impl Shell {
             && !already_reported
         {
             self.app_log_write(
-                &format!("Could not draw the incident scrollbar: {error}"),
+                &format!("Could not draw the messages scrollbar: {error}"),
                 false,
             );
         }
     }
 
     /// `WM_CTLCOLOREDIT` (the field for a new address) and
-    /// `WM_CTLCOLORSTATIC` (the read-only messages, and that field while it
-    /// cannot be used): the theme's colours for an edit control.
+    /// `WM_CTLCOLORSTATIC` (for a disabled field): the theme's edit colours.
     fn control_colours(&self, dc: HDC, control: HWND) -> LRESULT {
         let theme = self.theme();
         let (text, background) = if control != self.controls.field {
@@ -2261,7 +2224,7 @@ impl Shell {
     /// loop: the window procedures keep being called while the menu is open.
     fn popup(
         &self,
-        entries: &[MenuEntry],
+        entries: &[(usize, &str)],
         at: POINT,
         align: TRACK_POPUP_MENU_FLAGS,
     ) -> Option<usize> {
@@ -2284,25 +2247,11 @@ impl Shell {
     }
 
     fn show_more_menu(&self) {
-        let messages = self
-            .with_state(|state| state.messages_shown)
-            .unwrap_or(false);
-        let item = |id, text| MenuEntry::Item {
-            id,
-            text,
-            checked: false,
-        };
         let entries = [
-            item(MENU_EXPORT, "Export samples"),
-            item(MENU_OPEN_LOGS, "Open logs folder"),
-            item(MENU_RESET, "Reset statistics"),
-            item(MENU_SETTINGS, "Settings"),
-            MenuEntry::Separator,
-            MenuEntry::Item {
-                id: MENU_MESSAGES,
-                text: "Messages",
-                checked: messages,
-            },
+            (MENU_EXPORT, "Export samples"),
+            (MENU_OPEN_LOGS, "Open logs folder"),
+            (MENU_RESET, "Reset statistics"),
+            (MENU_SETTINGS, "Settings"),
         ];
         // Under the button, lined up with its right edge.
         let mut rect = RECT::default();
@@ -2322,7 +2271,6 @@ impl Shell {
                 self.refresh(Local::now());
             }
             Some(MENU_SETTINGS) => self.show_settings(true),
-            Some(MENU_MESSAGES) => self.toggle_messages(),
             _ => {}
         }
     }
@@ -2371,7 +2319,7 @@ impl Shell {
         let (width, height) = client_size(self.controls.main);
         if self
             .measure_chart_layout(width, height)
-            .is_some_and(|(_, _, layout)| self.chart_layout.get() != Some(layout))
+            .is_some_and(|(_, layout)| self.chart_layout.get() != Some(layout))
         {
             self.layout();
         } else if let Some(layout) = self.chart_layout.get() {
@@ -2436,7 +2384,7 @@ impl Shell {
                 && let Err(error) = ReleaseCapture()
             {
                 self.app_log_write(
-                    &format!("Could not release incident scrollbar capture: {error}"),
+                    &format!("Could not release the messages scrollbar: {error}"),
                     false,
                 );
             }
@@ -2478,7 +2426,7 @@ impl Shell {
             // SAFETY: The initialized event targets our child window.
             if let Err(error) = unsafe { TrackMouseEvent(&mut event) } {
                 self.app_log_write(
-                    &format!("Could not track the incident scrollbar pointer: {error}"),
+                    &format!("Could not track the pointer over the messages scrollbar: {error}"),
                     false,
                 );
                 return;
@@ -2550,7 +2498,7 @@ impl Shell {
                             invalidate(hwnd);
                         } else {
                             self.app_log_write(
-                                "Could not capture the incident scrollbar pointer",
+                                "Could not start dragging the messages scrollbar",
                                 false,
                             );
                         }
@@ -2652,10 +2600,7 @@ impl Shell {
         let mut rect = RECT::default();
         // SAFETY: outages is our live child and rect is an output rectangle.
         if let Err(error) = unsafe { GetWindowRect(self.controls.outages, &mut rect) } {
-            self.app_log_write(
-                &format!("Could not find the incident viewport: {error}"),
-                true,
-            );
+            self.app_log_write(&format!("Could not scroll messages: {error}"), true);
             return true;
         }
         if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
@@ -2841,10 +2786,10 @@ impl Shell {
             self.set_folder_hint("");
             self.set_startup_hint("");
         }
-        self.layout();
         if shown {
             self.fit_active_panel();
         }
+        self.layout();
         // The control that had the focus has just been hidden.
         self.focus(if shown {
             self.settings_home()
@@ -3022,6 +2967,22 @@ impl Shell {
         invalidate(self.controls.tray_checkbox);
     }
 
+    fn toggle_incident_log(&self) {
+        let shown = !self.show_incident_log.get();
+        if let Err(error) = settings::save_show_incident_log(&registry(), settings::PATH, shown) {
+            self.app_log_write(
+                &format!("Could not save the Show messages setting: {error}"),
+                true,
+            );
+            return;
+        }
+        self.show_incident_log.set(shown);
+        if shown {
+            self.fit_active_panel();
+        }
+        self.layout();
+    }
+
     fn toggle_startup(&self) {
         let current = self
             .with_state(|state| state.startup_state)
@@ -3062,6 +3023,11 @@ impl Shell {
     }
 
     fn reset_all_settings(&self) {
+        if let Err(error) = settings::reset_all(&registry(), settings::PATH) {
+            self.report_save(Err(error));
+            return;
+        }
+        self.show_incident_log.set(true);
         let current_startup = self
             .with_state(|state| state.startup_state)
             .unwrap_or(StartupState::Disabled);
@@ -3073,7 +3039,6 @@ impl Shell {
             startup_error = Some(format!("Could not update startup setting: {}", error));
         }
 
-        self.report_save(settings::reset_all(&registry(), settings::PATH));
         self.last_saved_placement.set(None);
         self.was_maximized.set(false);
         // SAFETY: `self.controls.main` is a valid top-level HWND owned by `self`.
@@ -3264,11 +3229,7 @@ impl Shell {
     }
 
     fn min_window_height(&self, dpi: u32) -> Option<i32> {
-        let mode = if self.with_state(|state| state.messages_shown) == Some(true) {
-            PanelMode::Messages
-        } else {
-            PanelMode::Incidents
-        };
+        let mode = incident_panel_mode(self.show_incident_log.get());
         let mut height = ui_layout::chart_min_client_height(dpi, mode);
         if self.settings_shown.get() {
             let (rows, _) = self.address_list();
@@ -3465,7 +3426,7 @@ impl Shell {
             (ID_ESCAPE, _) => self.show_settings(false),
             (ID_MORE, BN_CLICKED) => self.show_more_menu(),
             (ID_SETTINGS, _) => self.show_settings(true),
-            (ID_MESSAGES, _) => self.toggle_messages(),
+            (ID_INCIDENT_TOGGLE, BN_CLICKED) => self.toggle_incident_log(),
             (ID_BACK, BN_CLICKED) => self.show_settings(false),
             (ID_ADD, BN_CLICKED) => self.add_address(),
             (ID_RESTORE, BN_CLICKED) => self.restore_default_probes(),
@@ -3635,7 +3596,7 @@ impl Shell {
             }
             _ if msg == self.taskbar_created => {
                 // Explorer restarted and forgot every icon.
-                self.tray.add();
+                self.register_tray();
             }
             _ if msg != 0 && msg == self.show_existing => {
                 self.restore_from_tray();
@@ -3645,7 +3606,7 @@ impl Shell {
         Some(LRESULT(0))
     }
 
-    /// A panic must not unwind into USER32. Say so once in the messages; the
+    /// A panic must not unwind into USER32. Report it once; the
     /// message that failed gets default handling.
     fn report_panic(&self) {
         if !self.panic_reported.replace(true) {
@@ -3656,7 +3617,7 @@ impl Shell {
     }
 
     /// Reads the saved settings. Anything unreadable or malformed falls back
-    /// to its default and says so in the messages.
+    /// to its default and reports the problem.
     fn load_settings(&self) {
         let root = registry();
         let mut problems: Vec<String> = Vec::new();
@@ -3707,6 +3668,12 @@ impl Shell {
             problems.push(error.to_string());
             None
         });
+        self.show_incident_log.set(
+            settings::load_show_incident_log(&root, settings::PATH).unwrap_or_else(|error| {
+                problems.push(format!("Show messages: {error}"));
+                true
+            }),
+        );
         let initial_placement = settings::load_window_placement(&root, settings::PATH)
             .unwrap_or_else(|error| {
                 problems.push(error.to_string());
@@ -3729,15 +3696,11 @@ impl Shell {
         }
     }
 
-    /// Fills the window in the order the messages have always shown: the
-    /// startup line, any registry problem, then "Running". Returns whether
-    /// the window should start hidden in the system tray and any saved
-    /// placement to restore.
+    /// Returns whether to start hidden in the system tray and any saved placement.
     fn start(&self) -> (bool, Option<settings::WindowPlacement>) {
         let release = utils::release_version();
-        let startup = release.startup_message();
+        debug_line(&release.startup_message());
         self.with_state(|state| {
-            state.log_text = startup.clone();
             let started = state.engine.started_at();
             state.incident_startup = [
                 incident_start_line(
@@ -3747,16 +3710,8 @@ impl Shell {
                 format!("Contrac version: {}", release.header_version()),
             ];
         });
-        set_text(self.controls.log, &startup);
-        let dpi = self.dpi();
-        let (width, height) = ui_layout::INITIAL_CLIENT_SIZE;
-        if let Some((_, _, layout)) =
-            self.measure_chart_layout(ui_layout::scale(width, dpi), ui_layout::scale(height, dpi))
-        {
-            self.update_incidents(Local::now(), layout, false);
-        }
         self.load_settings();
-        size_initial_window(self.controls.main, dpi);
+        size_initial_window(self.controls.main, self.dpi());
         self.layout();
 
         let (start_minimized, initial_placement) = self
@@ -3968,6 +3923,8 @@ pub fn run(engine: Engine) -> Result<()> {
         taskbar_created: tray::taskbar_created_message(),
         show_existing: show_existing_message(),
         last_focus: Cell::new(controls.ranges[0]),
+        show_incident_log: Cell::new(true),
+        pending_problem_alerts: RefCell::new(Some(Vec::new())),
         panic_reported: Cell::new(false),
         dark: Cell::new(false),
         fonts: Cell::new(fonts),
@@ -4008,8 +3965,6 @@ pub fn run(engine: Engine) -> Result<()> {
             tracking_mouse: false,
             renderer: None,
             render_failed: false,
-            log_text: String::new(),
-            messages_shown: false,
             incident_position: IncidentPosition::default(),
             incident_startup: Default::default(),
             rows: Vec::new(),
@@ -4036,7 +3991,7 @@ pub fn run(engine: Engine) -> Result<()> {
     }
     .as_bool()
     {
-        return Err(anyhow!("Could not install the incident log input handler"));
+        return Err(anyhow!("Could not set up scrolling for messages"));
     }
     if !controls.tips.is_invalid() {
         // Wide enough for the sentence about local addresses on two
@@ -4064,7 +4019,7 @@ pub fn run(engine: Engine) -> Result<()> {
     shell.apply_theme();
     let (start_minimized, saved_placement) = shell.start();
 
-    shell.tray.add();
+    shell.register_tray();
     // SAFETY: `main` is a valid top-level HWND; `KillTimer` is called in `WM_DESTROY`.
     if unsafe { SetTimer(Some(main), POLL_TIMER_ID, POLL_MILLIS, None) } == 0 {
         return Err(anyhow!("Failed to start the polling timer"));
@@ -4214,9 +4169,43 @@ mod tests {
     }
 
     #[test]
+    fn incident_visibility_tracks_the_checkbox_and_active_panel() {
+        for (shown, settings, visible) in [
+            (true, false, true),
+            (true, true, false),
+            (false, true, false),
+            (false, false, false),
+            (true, false, true),
+        ] {
+            let layout = ui_layout::layout(640, 480, 96, incident_panel_mode(shown));
+            assert_eq!(
+                incident_pane_visible(settings, layout.incident_capacity),
+                visible
+            );
+        }
+    }
+
+    #[test]
+    fn tray_problem_titles_fit_without_splitting_utf16_surrogates() {
+        let ascii = "x".repeat(63);
+        assert_eq!(tray_problem_title(&ascii), ascii);
+        assert_eq!(tray_problem_title(&format!("{ascii}x")), ascii);
+        let fits = format!("{}\u{1F6A8}", "x".repeat(61));
+        assert_eq!(tray_problem_title(&format!("{fits}x")), fits);
+        assert_eq!(fits.encode_utf16().count(), 63);
+        let does_not_fit = "x".repeat(62);
+        assert_eq!(
+            tray_problem_title(&format!("{does_not_fit}\u{1F6A8}x")),
+            does_not_fit
+        );
+        assert_eq!(tray_problem_title("problem\0detail"), "problem");
+    }
+
+    #[test]
     fn hiding_incidents_redirects_active_and_remembered_focus_independently() {
         let pane = HWND(std::ptr::without_provenance_mut(1));
         let other = HWND(std::ptr::without_provenance_mut(2));
+        assert_eq!(incident_focus_redirect(pane, pane, pane), (true, true));
         assert_eq!(incident_focus_redirect(pane, pane, other), (true, true));
         assert_eq!(incident_focus_redirect(pane, other, pane), (false, true));
         assert_eq!(incident_focus_redirect(pane, other, other), (false, false));
