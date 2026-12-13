@@ -1017,7 +1017,7 @@ fn create_controls(main: HWND, instance: HINSTANCE) -> Result<Controls> {
     }
     let restore = button("Restore defaults", stop, ID_RESTORE)?;
     let change = button("Change", stop, ID_CHANGE)?;
-    let incident_checkbox = button("Show incident log", stop, ID_INCIDENT_TOGGLE)?;
+    let incident_checkbox = button("Show messages", stop, ID_INCIDENT_TOGGLE)?;
     let startup_checkbox = button("Start with Windows", stop, ID_STARTUP_TOGGLE)?;
     let tray_checkbox = button("Start in system tray", stop, ID_TRAY_TOGGLE)?;
     let reset_settings = button("Reset settings", stop, ID_RESET_SETTINGS)?;
@@ -1953,7 +1953,7 @@ impl Shell {
             && !already_reported
         {
             self.app_log_write(
-                &format!("Could not draw the incident scrollbar: {error}"),
+                &format!("Could not draw the messages scrollbar: {error}"),
                 false,
             );
         }
@@ -2384,7 +2384,7 @@ impl Shell {
                 && let Err(error) = ReleaseCapture()
             {
                 self.app_log_write(
-                    &format!("Could not release incident scrollbar capture: {error}"),
+                    &format!("Could not release the messages scrollbar: {error}"),
                     false,
                 );
             }
@@ -2426,7 +2426,7 @@ impl Shell {
             // SAFETY: The initialized event targets our child window.
             if let Err(error) = unsafe { TrackMouseEvent(&mut event) } {
                 self.app_log_write(
-                    &format!("Could not track the incident scrollbar pointer: {error}"),
+                    &format!("Could not track the pointer over the messages scrollbar: {error}"),
                     false,
                 );
                 return;
@@ -2498,7 +2498,7 @@ impl Shell {
                             invalidate(hwnd);
                         } else {
                             self.app_log_write(
-                                "Could not capture the incident scrollbar pointer",
+                                "Could not start dragging the messages scrollbar",
                                 false,
                             );
                         }
@@ -2600,10 +2600,7 @@ impl Shell {
         let mut rect = RECT::default();
         // SAFETY: outages is our live child and rect is an output rectangle.
         if let Err(error) = unsafe { GetWindowRect(self.controls.outages, &mut rect) } {
-            self.app_log_write(
-                &format!("Could not find the incident viewport: {error}"),
-                true,
-            );
+            self.app_log_write(&format!("Could not scroll messages: {error}"), true);
             return true;
         }
         if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
@@ -2974,7 +2971,7 @@ impl Shell {
         let shown = !self.show_incident_log.get();
         if let Err(error) = settings::save_show_incident_log(&registry(), settings::PATH, shown) {
             self.app_log_write(
-                &format!("Could not save incident log visibility: {error}"),
+                &format!("Could not save the Show messages setting: {error}"),
                 true,
             );
             return;
@@ -3673,7 +3670,7 @@ impl Shell {
         });
         self.show_incident_log.set(
             settings::load_show_incident_log(&root, settings::PATH).unwrap_or_else(|error| {
-                problems.push(format!("Show incident log: {error}"));
+                problems.push(format!("Show messages: {error}"));
                 true
             }),
         );
@@ -3994,7 +3991,7 @@ pub fn run(engine: Engine) -> Result<()> {
     }
     .as_bool()
     {
-        return Err(anyhow!("Could not install the incident log input handler"));
+        return Err(anyhow!("Could not set up scrolling for messages"));
     }
     if !controls.tips.is_invalid() {
         // Wide enough for the sentence about local addresses on two

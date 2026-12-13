@@ -65,10 +65,10 @@ pwsh -NoProfile -File .\msix\smoke.ps1 -Architecture x64
 powershell -MTA -NoProfile -File .\msix\smoke.ps1 -Architecture x64 -HiddenDesktop
 ```
 
-`msix/smoke.ps1` verifies non-activating launch, expected controls, the incident
-log's startup rows, tab stop and visibility toggle, settings panel round-trip,
+`msix/smoke.ps1` verifies non-activating launch, expected controls, the messages
+list's startup rows and tab stop, the **Show messages** setting, settings panel round-trip,
 non-blank chart capture, clean `WM_CLOSE` exit, and that saved user settings in
-`HKCU\SOFTWARE\Vivitap\Contrac` are left unchanged.
+`HKCU\SOFTWARE\Vivitap\Contrac`, including the `ShowMessages` value, are left unchanged.
 
 ## Versioning
 

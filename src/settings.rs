@@ -17,7 +17,7 @@ const TOP: &str = "GraphMax";
 const TIME_RANGE: &str = "TimeRange";
 const PROVIDERS: &str = "Providers";
 const LOG_FOLDER: &str = "LogFolder";
-const SHOW_INCIDENT_LOG: &str = "ShowIncidentLog";
+const SHOW_INCIDENT_LOG: &str = "ShowMessages";
 const START_MINIMIZED: &str = "StartMinimized";
 const WINDOW_PLACEMENT: &str = "WindowPlacement";
 
@@ -196,7 +196,7 @@ pub fn save_log_folder(root: &RegKey, path: &str, folder: Option<&str>) -> io::R
     }
 }
 
-/// Only an explicit `REG_DWORD` 0 hides the incident log.
+/// Only an explicit `REG_DWORD` 0 hides the messages list.
 pub fn load_show_incident_log(root: &RegKey, path: &str) -> io::Result<bool> {
     Ok(read::<u32>(root, path, SHOW_INCIDENT_LOG)? != Some(0))
 }
@@ -427,7 +427,7 @@ mod tests {
         let test = TestKey::new();
         save_show_incident_log(&test.root, &test.path, false).unwrap();
         let key = test.key();
-        assert_eq!(key.get_value::<u32, _>(SHOW_INCIDENT_LOG).unwrap(), 0);
+        assert_eq!(key.get_value::<u32, _>("ShowMessages").unwrap(), 0);
         assert!(!load_show_incident_log(&test.root, &test.path).unwrap());
 
         save_show_incident_log(&test.root, &test.path, true).unwrap();

@@ -80,7 +80,7 @@ pub const MAX_ADDRESS_ROWS: usize = 8;
 /// probes scroll inside the same region instead of growing the window.
 pub const MIN_VISIBLE_ADDRESS_ROWS: usize = 4;
 /// One above each address row, one under the last, two around the log folder,
-/// one after the incident log checkbox, and three around the startup checkboxes.
+/// one after the Show messages checkbox, and three around the startup checkboxes.
 pub const MAX_RULES: usize = MAX_ADDRESS_ROWS + 7;
 
 /// One probe address in the settings panel's list.
@@ -339,7 +339,7 @@ fn top_row(
 /// with "Add" beside it; a line for what is wrong with it; "Restore
 /// defaults"; the log folder's caption; its path with "Change" at the right,
 /// ruled above and below; a line for what is wrong with a chosen folder;
-/// the incident log checkbox, then the startup section.
+/// the Show messages checkbox, then the startup section.
 ///
 /// The rows share the height the rest does not need, between a minimum and
 /// their natural height. A client area shorter than
