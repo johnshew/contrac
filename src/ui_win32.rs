@@ -168,6 +168,7 @@ const ID_ADD: usize = 234;
 const ID_STARTUP_TOGGLE: usize = 235;
 const ID_TRAY_TOGGLE: usize = 236;
 const ID_RESET_SETTINGS: usize = 237;
+const ID_MESSAGES: u16 = 238;
 const ID_INCIDENT_TOGGLE: usize = 239;
 /// The field a new address is typed into.
 const ID_FIELD: usize = 241;
@@ -179,6 +180,7 @@ const MENU_EXPORT: usize = 1;
 const MENU_OPEN_LOGS: usize = 2;
 const MENU_RESET: usize = 3;
 const MENU_SETTINGS: usize = 4;
+const MENU_MESSAGES: usize = 5;
 
 /// What the "more actions" button shows. Its window text is words, for
 /// screen readers; the glyph is only drawn.
@@ -319,15 +321,16 @@ impl AddressView {
 struct Fonts {
     text: HFONT,
     mono: HFONT,
+    back: HFONT,
 }
 
 impl Fonts {
     fn create(window: HWND, dpi: u32) -> Fonts {
-        let font = |face: PCWSTR| {
+        let font = |face: PCWSTR, dips| {
             // SAFETY: `face` is a NUL-terminated static UTF-16 font family name.
             unsafe {
                 CreateFontW(
-                    -ui_layout::scale(TEXT_FONT_DIPS, dpi),
+                    -ui_layout::scale(dips, dpi),
                     0,
                     0,
                     0,
@@ -347,12 +350,12 @@ impl Fonts {
         // CreateFontW never fails for a missing face, it substitutes one, so
         // ask a DC which face each candidate really selects.
         let mut mono = HFONT::default();
-        // SAFETY: `window` is a valid HWND; the DC is released before returning,
+        // SAFETY: `window` is a valid HWND or null for the screen; the DC is released before returning,
         // `previous` is restored before deleting unused fonts, and `face` is a static PCWSTR.
         unsafe {
             let dc = GetDC(Some(window));
             for (index, face) in MONO_FACES.iter().enumerate() {
-                mono = font(*face);
+                mono = font(*face, TEXT_FONT_DIPS);
                 let previous = SelectObject(dc, mono.into());
                 let mut name = [0u16; 64];
                 let length = GetTextFaceW(dc, Some(&mut name)).max(1) as usize - 1;
@@ -368,16 +371,18 @@ impl Fonts {
             ReleaseDC(Some(window), dc);
         }
         Fonts {
-            text: font(TEXT_FACE),
+            text: font(TEXT_FACE, TEXT_FONT_DIPS),
             mono,
+            back: font(TEXT_FACE, 17),
         }
     }
 
     fn delete(self) {
-        // SAFETY: `self.text` and `self.mono` are owned HFONT handles no longer selected into any DC.
+        // SAFETY: These owned HFONT handles are no longer selected into any DC.
         unsafe {
             let _ = DeleteObject(self.text.into());
             let _ = DeleteObject(self.mono.into());
+            let _ = DeleteObject(self.back.into());
         }
     }
 }
@@ -1253,16 +1258,35 @@ fn folder_is_writable(folder: &Path) -> bool {
     made
 }
 
-fn build_menu(entries: &[(usize, &str)]) -> Option<HMENU> {
+enum MenuEntry {
+    Item {
+        id: usize,
+        label: &'static str,
+        checked: bool,
+    },
+    Separator,
+}
+
+fn build_menu(entries: &[MenuEntry]) -> windows::core::Result<HMENU> {
     // SAFETY: `CreatePopupMenu` returns an owned HMENU; each `text` buffer is
     // NUL-terminated and live for its `AppendMenuW` call.
     unsafe {
-        let menu = CreatePopupMenu().ok()?;
-        for &(id, text) in entries {
-            let text = wide(text);
-            let _ = AppendMenuW(menu, MF_STRING, id, PCWSTR(text.as_ptr()));
+        let menu = CreatePopupMenu()?;
+        for entry in entries {
+            let appended = match *entry {
+                MenuEntry::Item { id, label, checked } => {
+                    let text = wide(label);
+                    let state = if checked { MF_CHECKED } else { MF_UNCHECKED };
+                    AppendMenuW(menu, MF_STRING | state, id, PCWSTR(text.as_ptr()))
+                }
+                MenuEntry::Separator => AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()),
+            };
+            if let Err(error) = appended {
+                let _ = DestroyMenu(menu);
+                return Err(error);
+            }
         }
-        Some(menu)
+        Ok(menu)
     }
 }
 
@@ -1929,6 +1953,7 @@ impl Shell {
                     draw_text(dc, &view.state_text(), text, colour, DT_RIGHT);
                 }
             } else if hwnd == controls.back {
+                SelectObject(dc, fonts.back.into());
                 draw_text(dc, BACK_GLYPH, rect, theme.text, DT_CENTER);
                 self.draw_focus(item);
             } else if controls.removes.contains(&hwnd) {
@@ -2274,11 +2299,17 @@ impl Shell {
     /// loop: the window procedures keep being called while the menu is open.
     fn popup(
         &self,
-        entries: &[(usize, &str)],
+        entries: &[MenuEntry],
         at: POINT,
         align: TRACK_POPUP_MENU_FLAGS,
     ) -> Option<usize> {
-        let menu = build_menu(entries)?;
+        let menu = match build_menu(entries) {
+            Ok(menu) => menu,
+            Err(error) => {
+                self.app_log_write(&format!("Could not build the menu: {error}"), true);
+                return None;
+            }
+        };
         // SAFETY: `menu` is a valid popup menu created above and destroyed immediately after.
         let chosen = unsafe {
             let chosen = TrackPopupMenu(
@@ -2298,10 +2329,32 @@ impl Shell {
 
     fn show_more_menu(&self) {
         let entries = [
-            (MENU_EXPORT, "Export samples"),
-            (MENU_OPEN_LOGS, "Open logs folder"),
-            (MENU_RESET, "Reset statistics"),
-            (MENU_SETTINGS, "Settings"),
+            MenuEntry::Item {
+                id: MENU_EXPORT,
+                label: "Export samples",
+                checked: false,
+            },
+            MenuEntry::Item {
+                id: MENU_OPEN_LOGS,
+                label: "Open logs folder",
+                checked: false,
+            },
+            MenuEntry::Item {
+                id: MENU_RESET,
+                label: "Reset statistics",
+                checked: false,
+            },
+            MenuEntry::Item {
+                id: MENU_SETTINGS,
+                label: "Settings",
+                checked: false,
+            },
+            MenuEntry::Separator,
+            MenuEntry::Item {
+                id: MENU_MESSAGES,
+                label: "Messages",
+                checked: self.show_incident_log.get(),
+            },
         ];
         // Under the button, lined up with its right edge.
         let mut rect = RECT::default();
@@ -2321,6 +2374,7 @@ impl Shell {
                 self.refresh(Local::now());
             }
             Some(MENU_SETTINGS) => self.show_settings(true),
+            Some(MENU_MESSAGES) => self.toggle_incident_log(),
             _ => {}
         }
     }
@@ -3479,6 +3533,7 @@ impl Shell {
             (ID_ESCAPE, _) => self.show_settings(false),
             (ID_MORE, BN_CLICKED) => self.show_more_menu(),
             (ID_SETTINGS, _) => self.show_settings(true),
+            (id, _) if id == usize::from(ID_MESSAGES) => self.toggle_incident_log(),
             (ID_INCIDENT_TOGGLE, BN_CLICKED) => self.toggle_incident_log(),
             (ID_BACK, BN_CLICKED) => self.show_settings(false),
             (ID_ADD, BN_CLICKED) => self.add_address(),
@@ -4174,6 +4229,73 @@ pub fn run(engine: Engine) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn back_font_is_larger_than_text_and_fits_the_button() {
+        use windows::Win32::Graphics::Gdi::{GetTextMetricsW, TEXTMETRICW};
+
+        for (dpi, limit) in [(96, 24), (192, 48)] {
+            let window = HWND::default();
+            let fonts = Fonts::create(window, dpi);
+            // SAFETY: A null HWND requests the screen DC. Restore each previous
+            // selection and release the DC before deleting the fonts.
+            let [back, text] = unsafe {
+                let dc = GetDC(None);
+                let heights = [fonts.back, fonts.text].map(|font| {
+                    let previous = SelectObject(dc, font.into());
+                    let mut metrics = TEXTMETRICW::default();
+                    let measured = GetTextMetricsW(dc, &mut metrics);
+                    SelectObject(dc, previous);
+                    (!previous.is_invalid() && measured.as_bool()).then_some(metrics.tmHeight)
+                });
+                ReleaseDC(None, dc);
+                heights
+            };
+            fonts.delete();
+            let back = back.expect("measure back font");
+            let text = text.expect("measure text font");
+            assert!(back > text && back <= limit, "{dpi} DPI: {back} vs {text}");
+        }
+    }
+
+    #[test]
+    fn build_menu_preserves_separator_and_checked_states() {
+        struct OwnedMenu(HMENU);
+
+        impl Drop for OwnedMenu {
+            fn drop(&mut self) {
+                // SAFETY: This guard owns the popup menu.
+                let _ = unsafe { DestroyMenu(self.0) };
+            }
+        }
+
+        for (checked, expected) in [(true, MFS_CHECKED), (false, MFS_UNCHECKED)] {
+            let menu = OwnedMenu(
+                build_menu(&[
+                    MenuEntry::Separator,
+                    MenuEntry::Item {
+                        id: MENU_MESSAGES,
+                        label: "Messages",
+                        checked,
+                    },
+                ])
+                .expect("build popup menu"),
+            );
+            let info = |position| {
+                let mut info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_FTYPE | MIIM_STATE,
+                    ..Default::default()
+                };
+                // SAFETY: The guard keeps the menu live, and `info` is a valid output buffer.
+                unsafe { GetMenuItemInfoW(menu.0, position, true, &mut info) }
+                    .expect("read native menu item");
+                info
+            };
+            assert_eq!(info(0).fType, MFT_SEPARATOR);
+            assert_eq!(info(1).fState & MFS_CHECKED, expected);
+        }
+    }
 
     #[test]
     fn incident_rows_use_the_bottom_slots_when_the_pane_is_partly_filled() {

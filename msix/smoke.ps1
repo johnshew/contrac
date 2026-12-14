@@ -432,26 +432,34 @@ try {
         }
     }
     & $assertBelowChart $incidentPane[0]
-    $measure = { param($control)
+    $measure = { param([IntPtr]$handle)
         $rect = New-Object ContracSmoke.Native+Rectangle
-        if (-not [ContracSmoke.Native]::GetWindowRect($control.Handle, [ref]$rect)) {
-            throw "Cannot measure $($control.Class) '$($control.Text)'."
+        if (-not [ContracSmoke.Native]::GetWindowRect($handle, [ref]$rect)) {
+            throw "Cannot measure window handle $handle."
         }
         $rect
     }
-    $shownChart = & $measure $chart[0]
-    $shownStatus = & $measure $status[0]
-    & $openSettings
+    $shownChart = & $measure $chart[0].Handle
+    $shownStatus = & $measure $status[0].Handle
+    $shownWindow = & $measure $window
     $toggledIncidentLog = $true
-    & $clickIncidentToggle
-    & $closeSettings
-    if ((& $visible $incidentPane[0]) -or @(& $visibleEdits).Count -ne 0) {
-        throw 'Unchecking Show messages did not hide the list without a replacement EDIT.'
+    if (-not [ContracSmoke.Native]::PostMessage($window, 0x111, [IntPtr]238, [IntPtr]::Zero)) {
+        throw 'Could not post the Messages command.'
     }
-    $hiddenChart = & $measure $chart[0]
-    $hiddenStatus = & $measure $status[0]
-    if ($hiddenChart.Top -ne $shownChart.Top -or $hiddenChart.Bottom -le $shownChart.Bottom) {
+    if (-not (& $waitFor { -not (& $visible $incidentPane[0]) }) -or @(& $visibleEdits).Count -ne 0) {
+        throw 'The Messages command did not hide the list without a replacement EDIT.'
+    }
+    if (-not (& $waitFor {
+        $hiddenChart = & $measure $chart[0].Handle
+        $hiddenChart.Top -eq $shownChart.Top -and $hiddenChart.Bottom -gt $shownChart.Bottom
+    })) {
         throw 'The chart did not grow downward when messages were hidden.'
+    }
+    $hiddenStatus = & $measure $status[0].Handle
+    $hiddenWindow = & $measure $window
+    if (($hiddenWindow.Right - $hiddenWindow.Left) -ne ($shownWindow.Right - $shownWindow.Left) -or
+        ($hiddenWindow.Bottom - $hiddenWindow.Top) -ne ($shownWindow.Bottom - $shownWindow.Top)) {
+        throw 'Hiding messages changed the window size.'
     }
     if (-not (& $visible $status[0]) -or -not $hiddenStatus.Equals($shownStatus) -or
         [ContracSmoke.Native]::Text($status[0].Handle) -cnotmatch $statusPattern) {
@@ -466,10 +474,13 @@ try {
     & $openSettings
     & $clickIncidentToggle
     & $closeSettings
+    if (-not $ApplicationUserModelId -and $null -ne (& $readSaved).ShowMessagesKind) {
+        throw 'Re-checking Show messages did not clear the saved value.'
+    }
     & $assertIncidents
     & $assertBelowChart $incidentPane[0]
     if (@(& $visibleEdits).Count -ne 0) { throw 'An EDIT is visible after restoring the messages list.' }
-    if (-not (& $measure $chart[0]).Equals($shownChart)) {
+    if (-not (& $measure $chart[0].Handle).Equals($shownChart)) {
         throw 'Restoring messages did not return the chart to its previous size.'
     }
     $rectangle = New-Object ContracSmoke.Native+Rectangle
@@ -574,9 +585,6 @@ try {
     if ((& $describeSaved $savedBefore) -cne (& $describeSaved $savedAfter)) {
         throw "The check changed the saved settings: '$(& $describeSaved $savedBefore)' became '$(& $describeSaved $savedAfter)'."
     }
-    if (-not $ApplicationUserModelId -and $null -ne $savedAfter.ShowMessagesKind) {
-        throw 'Re-checking Show messages did not clear the saved value.'
-    }
     [ordered]@{
         architecture = $Architecture
         applicationUserModelId = $ApplicationUserModelId
@@ -589,9 +597,9 @@ try {
         dpiAwareness = @('Unaware', 'SystemAware', 'PerMonitorAware')[$dpiAwareness]
         restoredScreenshotSha256 = if ($TrayRestore) { (Get-FileHash -LiteralPath (Join-Path $outputDirectory 'window-restored.png') -Algorithm SHA256).Hash } else { $null }
         hiddenDesktop = [bool]$HiddenDesktop
-        checks = @(@('visible window', 'launch does not take focus', 'startup messages', 'expected controls', 'settings panel takes the window and gives it back', 'messages hide and return', 'saved probes and log folder unchanged', 'status line text', 'window capture', 'chart not blank', $trayCheck, 'Close exits successfully') |
+        checks = @(@('visible window', 'launch does not take focus', 'startup messages', 'expected controls', 'settings panel takes the window and gives it back', 'Messages command hides the list and Settings restores it', 'saved probes and log folder unchanged', 'status line text', 'window capture', 'chart not blank', $trayCheck, 'Close exits successfully') |
             Where-Object { ($checkFocus -or $_ -ne 'launch does not take focus') -and ($TrayRestore -or $_ -ne $trayCheck) })
-        notVerified = @(@('clean machine', 'packaged identity', 'settings persistence', 'live sampling', 'outage recovery', $trayCheck, 'tray icon and notifications', 'log export', 'upgrade', 'accessibility', 'Store screenshot readiness') |
+        notVerified = @(@('clean machine', 'packaged identity', 'settings persistence', 'interactive Messages popup', 'live sampling', 'outage recovery', $trayCheck, 'tray icon and notifications', 'log export', 'upgrade', 'accessibility', 'Store screenshot readiness') |
             Where-Object { -not $TrayRestore -or $_ -ne $trayCheck })
     } | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $outputDirectory 'smoke.json') -Encoding utf8
     Write-Host "PASS: native startup/capture/close smoke check. Evidence: $outputDirectory"

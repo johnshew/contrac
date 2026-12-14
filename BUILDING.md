@@ -66,9 +66,12 @@ powershell -MTA -NoProfile -File .\msix\smoke.ps1 -Architecture x64 -HiddenDeskt
 ```
 
 `msix/smoke.ps1` verifies non-activating launch, expected controls, the messages
-list's startup rows and tab stop, the **Show messages** setting, settings panel round-trip,
-non-blank chart capture, clean `WM_CLOSE` exit, and that saved user settings in
-`HKCU\SOFTWARE\Vivitap\Contrac`, including the `ShowMessages` value, are left unchanged.
+list's startup rows and tab stop, the Settings round-trip, non-blank chart capture,
+and clean `WM_CLOSE` exit. It hides the list through the **Messages** command
+and restores it through **Show messages** in Settings. It does not open the `...`
+popup; verify the visible checkmark and mouse or keyboard selection interactively.
+For unpackaged runs it also checks the `ShowMessages` registry writes and
+restores the original value or absence on cleanup.
 
 ## Versioning
 

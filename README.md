@@ -29,10 +29,11 @@ a log of every outage that you can show your provider.
   and brings the existing window to the front if launched again.
 
 In Settings you can change which addresses are checked (one to eight, in a
-scrollable list), choose where log files are saved, or turn off **Show messages**
-to give the chart more room. Hiding messages does not stop outage logging.
-You can also turn on **Start with Windows** or **Start in system tray**,
-or use **Reset settings** to return to defaults.
+scrollable list) or choose where log files are saved. The `...` menu's
+**Messages** item and Settings' **Show messages** checkbox control the same
+remembered preference. Hide messages to give the chart more room without
+stopping outage logging. In Settings you can also turn on **Start with Windows**
+or **Start in system tray**, or use **Reset settings** to return to defaults.
 
 ## Install
 
