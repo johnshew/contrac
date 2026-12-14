@@ -26,7 +26,7 @@ function Invoke-StoreReleaseGitHubRead {
         [string]$OutFile
     )
 
-    if ($Endpoint -notmatch '\Arepos/johnshew/contrac/(releases/tags/store-v[0-9.]+|git/ref/tags/store-v[0-9.]+|releases/assets/[0-9]+)\z') {
+    if ($Endpoint -notmatch '\Arepos/vivitap/contrac/(releases/tags/store-v[0-9.]+|git/ref/tags/store-v[0-9.]+|releases/assets/[0-9]+)\z') {
         throw 'Unexpected GitHub release endpoint.'
     }
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -86,7 +86,7 @@ function Get-StoreReleaseAssets {
     $command = Get-Command gh.exe -CommandType Application -ErrorAction SilentlyContinue
     $gh = if ($command) { $command.Source } else { Join-Path $env:ProgramFiles 'GitHub CLI\gh.exe' }
     if (-not (Test-Path -LiteralPath $gh -PathType Leaf)) { throw 'Authenticated GitHub CLI is required.' }
-    $api = 'repos/johnshew/contrac'
+    $api = 'repos/vivitap/contrac'
     $tag = "store-v$Version"
     $release = Invoke-StoreReleaseGitHubRead -GitHubCli $gh -Endpoint "$api/releases/tags/$tag"
     $tagRef = Invoke-StoreReleaseGitHubRead -GitHubCli $gh -Endpoint "$api/git/ref/tags/$tag"

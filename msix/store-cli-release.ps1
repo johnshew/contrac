@@ -119,7 +119,7 @@ function Assert-GitHubReleaseAvailable([string]$Version, [string]$Token) {
     $headers = @{ Authorization = "Bearer $Token"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
     $tag = [uri]::EscapeDataString("store-v$Version")
     foreach ($endpoint in @("releases/tags/$tag", "git/ref/tags/$tag")) {
-        $response = Invoke-WebRequest -Uri "https://api.github.com/repos/johnshew/contrac/$endpoint" -Headers $headers -SkipHttpErrorCheck
+        $response = Invoke-WebRequest -Uri "https://api.github.com/repos/vivitap/contrac/$endpoint" -Headers $headers -SkipHttpErrorCheck
         if ($response.StatusCode -eq 200) { throw 'The configured GitHub release or tag already exists; inspect its immutable assets before resuming.' }
         if ($response.StatusCode -ne 404) { throw 'GitHub release availability could not be verified; no candidate should be rebuilt.' }
     }
@@ -155,7 +155,7 @@ function Invoke-DeploymentApi {
     if (-not $env:GH_TOKEN) { throw 'GitHub authentication is required for deployment state.' }
     if ($Endpoint -notmatch '\A(deployments|releases)(/|\?|$)') { throw 'Unexpected deployment endpoint.' }
     $parameters = @{
-        Uri = "https://api.github.com/repos/johnshew/contrac/$Endpoint"
+        Uri = "https://api.github.com/repos/vivitap/contrac/$Endpoint"
         Method = $Method
         Headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json'; 'X-GitHub-Api-Version' = '2022-11-28' }
     }
@@ -181,7 +181,7 @@ function Get-DeploymentStage($Deployment) {
 function Set-DeploymentStage($Deployment, [string]$Stage, [string]$SubmissionId, [string]$State = 'in_progress') {
     $body = @{ state = $State; description = $Stage; auto_inactive = $false }
     if ($SubmissionId) { $body.environment_url = "https://partner.microsoft.com/en-us/dashboard/products/$productId/submissions/$SubmissionId" }
-    if ($env:GITHUB_RUN_ID -match '\A[0-9]+\z') { $body.log_url = "https://github.com/johnshew/contrac/actions/runs/$env:GITHUB_RUN_ID" }
+    if ($env:GITHUB_RUN_ID -match '\A[0-9]+\z') { $body.log_url = "https://github.com/vivitap/contrac/actions/runs/$env:GITHUB_RUN_ID" }
     $null = Invoke-DeploymentApi "deployments/$($Deployment.id)/statuses" 'POST' $body
     if ($State -ne 'failure') { Write-Host "Deployment $($Deployment.id): $Stage" }
 }

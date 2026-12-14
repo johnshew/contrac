@@ -46,7 +46,7 @@ Connection Tracker needs 64-bit Windows 10 or 11.
 ### Portable download (Windows x64)
 
 Download `Contrac_<StoreVersion>_x64.exe` and `SHA256SUMS.txt` from the
-[latest GitHub release](https://github.com/johnshew/contrac/releases/latest).
+[latest GitHub release](https://github.com/vivitap/contrac/releases/latest).
 No installation is needed: copy the `.exe` to any folder and run it without
 MSIX or a Visual C++ redistributable. The unpackaged app still saves settings
 in the `HKCU` registry and writes logs to Documents by default.
