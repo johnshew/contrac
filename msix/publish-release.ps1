@@ -29,7 +29,7 @@ $headers = @{
     Accept = 'application/vnd.github+json'
     'X-GitHub-Api-Version' = '2022-11-28'
 }
-$api = 'https://api.github.com/repos/johnshew/contrac'
+$api = 'https://api.github.com/repos/vivitap/contrac'
 $existing = Invoke-WebRequest -Uri "$api/releases/tags/$tag" -Headers $headers -SkipHttpErrorCheck
 if ($existing.StatusCode -ne 404) { throw 'Release already exists or cannot be checked. Inspect it; do not replace its assets.' }
 $existingTag = Invoke-WebRequest -Uri "$api/git/ref/tags/$tag" -Headers $headers -SkipHttpErrorCheck
@@ -58,7 +58,7 @@ $draft = Invoke-RestMethod -Method Post -Uri "$api/releases" -Headers $headers -
 Write-Host "Created draft release $($draft.id). Failures leave it as a draft for inspection; do not blindly rerun."
 foreach ($file in $files) {
     $localHash = (Get-FileHash -LiteralPath $file.Path -Algorithm SHA256).Hash.ToLowerInvariant()
-    $uri = "https://uploads.github.com/repos/johnshew/contrac/releases/$($draft.id)/assets?name=$([uri]::EscapeDataString($file.Name))"
+    $uri = "https://uploads.github.com/repos/vivitap/contrac/releases/$($draft.id)/assets?name=$([uri]::EscapeDataString($file.Name))"
     $uploaded = Invoke-RestMethod -Method Post -Uri $uri -Headers $headers -ContentType 'application/octet-stream' -InFile $file.Path
     if ($uploaded.state -ne 'uploaded' -or $uploaded.size -ne (Get-Item -LiteralPath $file.Path).Length -or
         $uploaded.digest -ne "sha256:$localHash") { throw "Uploaded asset verification failed: $($file.Name). Draft retained." }

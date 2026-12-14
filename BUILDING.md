@@ -160,7 +160,7 @@ integrity against the release manifest, not publisher identity.
 - **`store` environment** (restricted to `main`):
   - Variables: `STORE_TENANT_ID`, `STORE_CLIENT_ID`, `STORE_SELLER_ID`.
   - Authentication: Entra workload identity federation trusting GitHub OIDC
-    subject `repo:johnshew/contrac:environment:store` (audience
+    subject `repo:vivitap/contrac:environment:store` (audience
     `api://AzureADTokenExchange`). No long-lived Store client secrets or local
     certificates are stored in GitHub.
 - **`test-signing` environment**:
