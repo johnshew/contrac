@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "storeVersion": "2.2.0.0",
+  "storeVersion": "2.2.1.0",
   "architecture": "x64",
   "packageFormat": "msixbundle",
   "rustVersion": "1.100.1",
   "storeCliVersion": "0.4.2",
   "storeCliInformationalVersion": "0.4.2.2+9731b77e47",
   "locale": "en-us",
-  "releaseNotes": "Review outage messages below the chart with your mouse or keyboard, or turn off Show messages in Settings to give the chart more room. See when Contrac started and which version is running at a glance. Download a portable copy to run Contrac without installing it.",
+  "releaseNotes": "Hide or show outage messages anytime from the menu or Settings—your choice is remembered across restarts, and hiding messages gives the live chart more room. Clearer, less repetitive Windows notifications when an error occurs, plus a larger Back arrow in Settings.",
   "privacyUrl": "https://vivitap.com/privacy.html"
 }
